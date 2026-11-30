@@ -39,6 +39,8 @@ class PurchaseController extends Controller
             'items.*.new_product.price'         => 'required_with:items.*.new_product|numeric|min:0',
             'items.*.new_product.sku'           => 'nullable|string|max:100',
             'items.*.new_product.barcode'       => 'nullable|string|max:100',
+            'items.*.new_product.qr_code'       => 'nullable|string|max:500',
+            'items.*.new_product.code_type'     => 'nullable|in:barcode,qr_code',
             'items.*.new_product.unit'          => 'nullable|string|max:50',
             'items.*.new_product.category_id'   => 'nullable|exists:categories,id',
             'items.*.new_product.new_category'  => 'nullable|string|max:255',
@@ -60,6 +62,22 @@ class PurchaseController extends Controller
                     'success' => false,
                     'message' => "Item #" . ($index + 1) . " must have either an existing product or a new product name.",
                 ], 422);
+            }
+        }
+
+        $newProductCount = collect($items)
+            ->filter(fn ($item) => empty($item['product_id']) && !empty($item['new_product']))
+            ->count();
+
+        if ($newProductCount > 0) {
+            $actor  = auth()->user();
+            $tenant = $actor?->tenant;
+            if ($tenant && ($quotaMsg = \App\Services\SubscriptionService::productQuotaViolation($tenant, $newProductCount, $actor))) {
+                return response()->json([
+                    'success' => false,
+                    'code'    => 'PRODUCT_LIMIT_REACHED',
+                    'message' => $quotaMsg,
+                ], 403);
             }
         }
 
@@ -98,6 +116,8 @@ class PurchaseController extends Controller
                                 return $prefix . '-' . uniqid();
                             })(),
                         'barcode'          => $np['barcode']          ?? null,
+                        'qr_code'          => $np['qr_code']          ?? null,
+                        'code_type'        => $np['code_type']        ?? (!empty($np['qr_code']) && empty($np['barcode']) ? 'qr_code' : 'barcode'),
                         'unit'             => $np['unit']             ?? null,
                         'category_id'      => $categoryId,
                         'supplier_id'      => $supplierId,
@@ -256,7 +276,7 @@ class PurchaseController extends Controller
         });
     }
 
-    public function getMonthlyReport(Request $request): JsonResponse
+    public function getMonthlyReport(Request $request, \App\Services\ReportService $reportService): JsonResponse
     {
         $user = Auth::user();
         $isPrivileged = $user->roles()->pluck('name')
@@ -269,22 +289,10 @@ class PurchaseController extends Controller
 
         $validated = $request->validate(['month' => 'required|date_format:Y-m']);
 
-        [$year, $month] = explode('-', $validated['month']);
-
-        $purchases = Purchase::whereYear('purchase_date', $year)
-                             ->whereMonth('purchase_date', $month)
-                             ->with(['supplier', 'purchaseItems.product'])
-                             ->get();
-
-        return response()->json(['success' => true, 'data' => [
-            'month'              => $validated['month'],
-            'total_purchases'    => $purchases->sum('total_amount'),
-            'total_transactions' => $purchases->count(),
-            'purchases'          => $purchases,
-        ]]);
+        return response()->json(['success' => true, 'data' => $reportService->getMonthlyPurchasesReport($validated['month'])]);
     }
 
-    public function getDailyReport(Request $request): JsonResponse
+    public function getDailyReport(Request $request, \App\Services\ReportService $reportService): JsonResponse
     {
         $user = Auth::user();
         $isPrivileged = $user->roles()->pluck('name')
@@ -297,30 +305,6 @@ class PurchaseController extends Controller
 
         $validated = $request->validate(['date' => 'required|date_format:Y-m-d']);
 
-        $purchases = Purchase::whereDate('purchase_date', $validated['date'])
-                             ->with(['supplier', 'purchaseItems.product'])
-                             ->orderBy('purchase_date', 'desc')
-                             ->get();
-
-        // Aggregate totals per supplier for a quick breakdown
-        $bySupplier = $purchases->groupBy(fn($p) => $p->supplier?->name ?? 'Unknown')
-            ->map(fn($group, $name) => [
-                'supplier'           => $name,
-                'transactions'       => $group->count(),
-                'total_amount'       => $group->sum('total_amount'),
-            ])
-            ->values();
-
-        // Total items purchased across all orders
-        $totalItems = $purchases->sum(fn($p) => $p->purchaseItems->count());
-
-        return response()->json(['success' => true, 'data' => [
-            'date'               => $validated['date'],
-            'total_amount'       => $purchases->sum('total_amount'),
-            'total_transactions' => $purchases->count(),
-            'total_items'        => $totalItems,
-            'by_supplier'        => $bySupplier,
-            'purchases'          => $purchases,
-        ]]);
+        return response()->json(['success' => true, 'data' => $reportService->getDailyPurchasesReport($validated['date'])]);
     }
 }

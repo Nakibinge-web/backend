@@ -16,6 +16,8 @@ class Product extends Model
         'name',
         'sku',
         'barcode',
+        'qr_code',
+        'code_type',
         'unit',
         'category_id',
         'supplier_id',
@@ -77,7 +79,7 @@ class Product extends Model
     public function sales()
     {
         return $this->belongsToMany(Sale::class, 'sale_items')
-                    ->withPivot('id', 'tenant_id', 'quantity', 'price', 'subtotal')
+                    ->withPivot('id', 'tenant_id', 'quantity', 'price', 'cost_price', 'subtotal')
                     ->withTimestamps();
     }
 

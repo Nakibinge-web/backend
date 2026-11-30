@@ -17,10 +17,32 @@ class EnsureTenantMiddleware
             return response()->json(['success' => false, 'message' => 'Tenant not identified.'], 403);
         }
 
+        // Block disabled users from using existing tokens
+        if (!$user->is_active) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your account has been disabled.',
+            ], 403);
+        }
+
         $tenant = Tenant::find($user->tenant_id);
 
         if (!$tenant) {
             return response()->json(['success' => false, 'message' => 'Tenant not found.'], 403);
+        }
+
+        if (!$request->is('api/logout') && !$user->hasRole('developer') && $tenant->isSubscriptionExpired()) {
+            return response()->json(
+                $tenant->subscriptionBlockedPayload($user->hasRole('owner'), false),
+                403
+            );
+        }
+
+        if ($tenant->status === 'suspended') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your business account has been suspended. Please contact platform administration.',
+            ], 403);
         }
 
         // Store tenant on the request for controllers to access

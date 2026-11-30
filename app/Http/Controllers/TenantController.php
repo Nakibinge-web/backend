@@ -31,8 +31,15 @@ class TenantController extends Controller
             'name' => 'required|string|max:255',
             'email' => 'required|email|unique:tenants,email',
             'phone' => 'nullable|string|max:20',
-            'address' => 'nullable|string'
+            'contacts' => 'nullable|array',
+            'address' => 'nullable|string',
+            'receipt_color' => 'nullable|string|max:30',
+            'logo' => 'nullable|file|mimes:jpeg,png,jpg,gif,svg,webp|max:5120'
         ]);
+
+        if ($request->hasFile('logo') && $request->file('logo')->isValid()) {
+            $validated['logo_path'] = $request->file('logo')->store('logos', 'public');
+        }
 
         $tenant = Tenant::create($validated);
 
@@ -65,8 +72,20 @@ class TenantController extends Controller
             'name' => 'sometimes|required|string|max:255',
             'email' => 'sometimes|required|email|unique:tenants,email,' . $tenant->id,
             'phone' => 'nullable|string|max:20',
-            'address' => 'nullable|string'
+            'contacts' => 'nullable|array',
+            'contacts.*.type' => 'required|string|max:50',
+            'contacts.*.number' => 'required|string|max:20',
+            'address' => 'nullable|string',
+            'receipt_color' => 'nullable|string|max:30',
+            'logo' => 'nullable|file|mimes:jpeg,png,jpg,gif,svg,webp|max:5120'
         ]);
+
+        if ($request->hasFile('logo') && $request->file('logo')->isValid()) {
+            if ($tenant->logo_path && \Illuminate\Support\Facades\Storage::disk('public')->exists($tenant->logo_path)) {
+                \Illuminate\Support\Facades\Storage::disk('public')->delete($tenant->logo_path);
+            }
+            $validated['logo_path'] = $request->file('logo')->store('logos', 'public');
+        }
 
         $tenant->update($validated);
 

@@ -2,184 +2,247 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\Sale;
-use App\Models\Purchase;
-use App\Models\Product;
-use App\Models\SaleItem;
-use Illuminate\Http\Request;
+use App\Models\Chat;
+use App\Models\User;
+use App\Services\Ai\AiManager;
+use App\Services\Ai\AiProviderException;
+use App\Services\Ai\PromptInjectionException;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Http;
-use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class AiController extends Controller
 {
+    public function __construct(private AiManager $ai)
+    {
+    }
+
+    /**
+     * Resolve the authenticated user alongside their bound tenant ID for strict tenant isolation.
+     *
+     * @return array{0: User, 1: int}|null
+     */
+    private function resolveTenantUser(): ?array
+    {
+        $user = Auth::user();
+        if (!$user || !$user->tenant_id) {
+            return null;
+        }
+
+        $tenantId = app()->has('current_tenant')
+            ? (int) app('current_tenant')->id
+            : (int) $user->tenant_id;
+
+        if ((int) $user->tenant_id !== $tenantId) {
+            return null;
+        }
+
+        return [$user, $tenantId];
+    }
+
+    /**
+     * GET /api/ai/status
+     * Return active AI provider, configured provider availability (booleans only), and failover settings.
+     */
+    public function status(): JsonResponse
+    {
+        $tenant = Auth::user()?->tenant;
+
+        return response()->json([
+            'success' => true,
+            'data'    => $this->ai->getStatus($tenant),
+        ]);
+    }
+
+    /**
+     * PUT /api/ai/provider
+     * Switch active provider between 'mistral', 'gemini', or 'auto' (.env default) for the tenant.
+     * Restricted to Owner / Admin users.
+     */
+    public function updateProvider(Request $request): JsonResponse
+    {
+        $user = Auth::user();
+        if (!$user || (!$user->hasRole('owner') && !$user->hasRole('admin'))) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Only business owners or administrators can switch AI providers.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'provider' => 'required|in:mistral,gemini,auto',
+        ]);
+
+        $tenant = $user->tenant;
+        if (!$tenant) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Business tenant not found.',
+            ], 404);
+        }
+
+        $value = $validated['provider'] === 'auto' ? null : $validated['provider'];
+        $tenant->update(['ai_provider' => $value]);
+        $tenant->refresh();
+
+        $status = $this->ai->getStatus($tenant);
+
+        return response()->json([
+            'success' => true,
+            'message' => "AI Assistant switched to {$status['active_label']}.",
+            'data'    => $status,
+        ]);
+    }
+
+    /**
+     * GET /api/ai/chats
+     * Return previous AI chat messages belonging strictly to the authenticated user & tenant.
+     */
+    public function history(): JsonResponse
+    {
+        $resolved = $this->resolveTenantUser();
+        if (!$resolved) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Tenant not identified.',
+            ], 403);
+        }
+
+        [$user, $tenantId] = $resolved;
+
+        $chats = Chat::query()
+            ->where('tenant_id', $tenantId)
+            ->where('user_id', $user->id)
+            ->orderBy('id', 'asc')
+            ->get([
+                'id',
+                'tenant_id',
+                'user_id',
+                'role',
+                'message',
+                'provider',
+                'provider_label',
+                'model',
+                'failover_used',
+                'created_at',
+            ]);
+
+        return response()->json([
+            'success' => true,
+            'data'    => $chats,
+        ]);
+    }
+
+    /**
+     * DELETE /api/ai/chats
+     * Clear AI chat history belonging strictly to the authenticated user & tenant.
+     */
+    public function clearHistory(): JsonResponse
+    {
+        $resolved = $this->resolveTenantUser();
+        if (!$resolved) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Tenant not identified.',
+            ], 403);
+        }
+
+        [$user, $tenantId] = $resolved;
+
+        $deleted = Chat::query()
+            ->where('tenant_id', $tenantId)
+            ->where('user_id', $user->id)
+            ->delete();
+
+        return response()->json([
+            'success' => true,
+            'deleted' => $deleted,
+            'message' => 'Chat history cleared.',
+        ]);
+    }
+
     /**
      * POST /api/ai/chat
-     * Accepts { question: string } and returns an AI-generated answer
-     * grounded in the tenant's actual business data.
+     * Accepts { question: string }, persists the user prompt and AI answer in chats scoped
+     * strictly to the tenant & user, and returns the generated response.
      */
     public function chat(Request $request): JsonResponse
     {
         $request->validate(['question' => 'required|string|max:1000']);
 
-        $apiKey = config('services.mistral.key');
-        if (!$apiKey) {
+        $resolved = $this->resolveTenantUser();
+        if (!$resolved) {
             return response()->json([
                 'success' => false,
-                'message' => 'AI service is not configured. Please set MISTRAL_API_KEY in your .env file.',
-            ], 503);
+                'message' => 'Tenant not identified.',
+            ], 403);
         }
 
-        $context = $this->buildContext();
+        [$user, $tenantId] = $resolved;
+        $question = trim((string) $request->question);
 
-        $systemPrompt = <<<PROMPT
-You are a smart financial and business analyst assistant embedded in an inventory and sales management system.
-You help small business owners understand their financial performance, spot trends, and make better decisions.
-
-Always:
-- Be concise but thorough. Use bullet points for lists.
-- Format currency as UGX with comma separators (e.g. UGX 1,200,000).
-- When asked to forecast, use the historical data provided and state your assumptions clearly.
-- If the data is insufficient for a reliable forecast, say so honestly and suggest what data would help.
-- Keep a friendly, professional tone — like a trusted business advisor.
-
-Here is the current business data snapshot:
-
-{$context}
-PROMPT;
-
-        $payload = [
-            'model'       => 'mistral-small-latest',
-            'messages'    => [
-                ['role' => 'system', 'content' => $systemPrompt],
-                ['role' => 'user',   'content' => $request->question],
-            ],
-            'temperature' => 0.4,
-            'max_tokens'  => 1024,
-        ];
-
-        $response = Http::timeout(30)
-            ->withHeaders([
-                'Authorization' => 'Bearer ' . $apiKey,
-                'Content-Type'  => 'application/json',
-            ])
-            ->post('https://api.mistral.ai/v1/chat/completions', $payload);
-
-        if (!$response->successful()) {
-            $errorMsg = $response->json('message') ?? $response->json('error.message') ?? 'Unknown error';
-            $status   = $response->status();
-
-            if ($status === 429) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'The AI service is temporarily rate-limited. Please wait a moment and try again.',
-                ], 429);
-            }
-
+        if ($question === '') {
             return response()->json([
                 'success' => false,
-                'message' => "AI service error: {$errorMsg}",
-            ], 502);
+                'message' => 'The question field is required.',
+            ], 422);
         }
 
-        $text = $response->json('choices.0.message.content') ?? 'No response generated.';
+        try {
+            $result = $this->ai->chat($user, $question);
 
-        return response()->json(['success' => true, 'answer' => $text]);
-    }
+            [$userChat, $assistantChat] = DB::transaction(function () use ($tenantId, $user, $question, $result) {
+                $u = Chat::create([
+                    'tenant_id' => $tenantId,
+                    'user_id'   => $user->id,
+                    'role'      => 'user',
+                    'message'   => $question,
+                ]);
 
-    /**
-     * Build a rich text context snapshot from the tenant's live data.
-     */
-    private function buildContext(): string
-    {
-        $tenantId = Auth::user()->tenant_id;
-        $now      = Carbon::now();
+                $a = Chat::create([
+                    'tenant_id'      => $tenantId,
+                    'user_id'        => $user->id,
+                    'role'           => 'assistant',
+                    'message'        => $result['answer'],
+                    'provider'       => $result['provider'] ?? null,
+                    'provider_label' => $result['provider_label'] ?? null,
+                    'model'          => $result['model'] ?? null,
+                    'failover_used'  => (bool) ($result['failover_used'] ?? false),
+                ]);
 
-        // ── Sales snapshots ──────────────────────────────────────────
-        $allSales = Sale::where('tenant_id', $tenantId)->get();
+                return [$u, $a];
+            });
 
-        $salesToday    = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->isToday());
-        $salesThisWeek = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->isCurrentWeek());
-        $salesThisMon  = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->isCurrentMonth());
-        $salesLastMon  = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->month === $now->copy()->subMonth()->month
-                                                   && Carbon::parse($s->sale_date)->year  === $now->copy()->subMonth()->year);
+            return response()->json([
+                'success'           => true,
+                'answer'            => $result['answer'],
+                'provider'          => $result['provider'],
+                'provider_label'    => $result['provider_label'],
+                'model'             => $result['model'],
+                'failover_used'     => $result['failover_used'],
+                'primary_provider'  => $result['primary_provider'],
+                'user_message'      => $userChat,
+                'assistant_message' => $assistantChat,
+            ]);
+        } catch (PromptInjectionException $e) {
+            return response()->json([
+                'success'          => false,
+                'security_blocked' => true,
+                'rule'             => $e->rule,
+                'message'          => $e->getMessage(),
+            ], 422);
+        } catch (AiProviderException $e) {
+            $status = ($e->httpStatus >= 400 && $e->httpStatus < 600) ? $e->httpStatus : 502;
+            $msg = $status === 429
+                ? 'The AI service is temporarily rate-limited or quota-exhausted. Please switch providers or try again in a moment.'
+                : $e->getMessage();
 
-        // Monthly trend — last 6 months
-        $monthlyTrend = [];
-        for ($i = 5; $i >= 0; $i--) {
-            $month = $now->copy()->subMonths($i);
-            $label = $month->format('M Y');
-            $total = $allSales
-                ->filter(fn($s) => Carbon::parse($s->sale_date)->month === (int)$month->month
-                                && Carbon::parse($s->sale_date)->year  === (int)$month->year)
-                ->sum('total_amount');
-            $monthlyTrend[] = "{$label}: UGX " . number_format($total, 0);
+            return response()->json([
+                'success'  => false,
+                'provider' => $e->provider,
+                'message'  => $msg,
+            ], $status);
         }
-
-        // ── Purchases ────────────────────────────────────────────────
-        $allPurchases  = Purchase::where('tenant_id', $tenantId)->get();
-        $purchThisMon  = $allPurchases->filter(fn($p) => Carbon::parse($p->purchase_date ?? $p->created_at)->isCurrentMonth());
-
-        // ── Products ─────────────────────────────────────────────────
-        $products   = Product::where('tenant_id', $tenantId)->get();
-        $lowStock   = $products->filter(fn($p) => $p->stock <= $p->reorder_level && $p->stock > 0);
-        $outOfStock = $products->filter(fn($p) => $p->stock <= 0);
-
-        // Top 5 products by revenue (using sale_items)
-        $productRevenue = SaleItem::whereHas('sale', fn($q) => $q->where('tenant_id', $tenantId))
-            ->with('product:id,name')
-            ->get()
-            ->groupBy('product_id')
-            ->map(fn($items) => [
-                'name'    => $items->first()->product->name ?? "Product #{$items->first()->product_id}",
-                'revenue' => $items->sum('subtotal'),
-                'qty'     => $items->sum('quantity'),
-            ])
-            ->sortByDesc('revenue')
-            ->take(5);
-
-        // ── Profit estimate ──────────────────────────────────────────
-        $totalRevenue  = $allSales->where('sale_date', '>=', $now->copy()->startOfMonth())->sum('total_amount');
-        $totalCosts    = $purchThisMon->sum('total_amount');
-        $grossProfit   = $totalRevenue - $totalCosts;
-
-        // ── Build the context string ─────────────────────────────────
-        $topProductsStr = $productRevenue->map(fn($p) => "  - {$p['name']}: UGX " . number_format($p['revenue'], 0) . " ({$p['qty']} units)")->implode("\n");
-        $lowStockStr    = $lowStock->map(fn($p) => "  - {$p->name}: {$p->stock} left (reorder at {$p->reorder_level})")->implode("\n") ?: '  None';
-        $outStockStr    = $outOfStock->map(fn($p) => "  - {$p->name}")->implode("\n") ?: '  None';
-        $trendStr       = implode(', ', $monthlyTrend);
-
-        return <<<CONTEXT
-DATE: {$now->toDateString()}
-
-SALES SUMMARY:
-- Today: UGX {$this->fmt($salesToday->sum('total_amount'))} ({$salesToday->count()} transactions)
-- This week: UGX {$this->fmt($salesThisWeek->sum('total_amount'))} ({$salesThisWeek->count()} transactions)
-- This month: UGX {$this->fmt($salesThisMon->sum('total_amount'))} ({$salesThisMon->count()} transactions)
-- Last month: UGX {$this->fmt($salesLastMon->sum('total_amount'))} ({$salesLastMon->count()} transactions)
-- All-time total sales: UGX {$this->fmt($allSales->sum('total_amount'))} ({$allSales->count()} transactions)
-
-MONTHLY REVENUE TREND (last 6 months):
-{$trendStr}
-
-PURCHASES (this month): UGX {$this->fmt($purchThisMon->sum('total_amount'))} ({$purchThisMon->count()} purchase orders)
-ESTIMATED GROSS PROFIT (this month): UGX {$this->fmt($grossProfit)}
-
-INVENTORY:
-- Total products: {$products->count()}
-- Low stock items ({$lowStock->count()}):
-{$lowStockStr}
-- Out of stock ({$outOfStock->count()}):
-{$outStockStr}
-
-TOP 5 PRODUCTS BY ALL-TIME REVENUE:
-{$topProductsStr}
-CONTEXT;
-    }
-
-    private function fmt(float $amount): string
-    {
-        return number_format($amount, 0);
     }
 }

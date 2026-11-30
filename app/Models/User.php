@@ -21,8 +21,10 @@ class User extends Authenticatable
     protected $fillable = [
         'tenant_id',
         'name',
+        'username',
         'email',
         'password',
+        'is_active',
         'created_by',
     ];
 
@@ -44,7 +46,8 @@ class User extends Authenticatable
     protected function casts(): array
     {
         return [
-            'password' => 'hashed',
+            'password'  => 'hashed',
+            'is_active' => 'boolean',
         ];
     }
 
@@ -61,7 +64,12 @@ class User extends Authenticatable
 
     public function hasRole(string $role): bool
     {
-        return $this->roles()->where('name', $role)->exists();
+        // Load roles if not already loaded
+        if (!$this->relationLoaded('roles')) {
+            $this->load('roles');
+        }
+        
+        return $this->roles->contains('name', $role);
     }
 
     /**
@@ -81,8 +89,36 @@ class User extends Authenticatable
             ->exists();
     }
 
+    public function hasDeveloperPermission(string $permission): bool
+    {
+        return $this->roles()
+            ->where('name', 'developer')
+            ->whereHas('permissions', function ($q) use ($permission) {
+                $q->where('name', $permission);
+            })
+            ->exists();
+    }
+
+    public function isDeveloper(): bool
+    {
+        return $this->hasDeveloperPermission('developer.portal.access');
+    }
+
+    /**
+     * Developers have full access to application features regardless of tenant payment status or package limits.
+     */
+    public function canBypassSubscriptionLimits(): bool
+    {
+        return $this->hasRole('developer');
+    }
+
     public function sales()
     {
         return $this->hasMany(Sale::class);
+    }
+
+    public function chats()
+    {
+        return $this->hasMany(Chat::class);
     }
 }
