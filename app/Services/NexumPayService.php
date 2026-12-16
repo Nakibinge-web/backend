@@ -312,9 +312,16 @@ class NexumPayService
         $data = $response->json();
 
         $statusField = strtoupper((string) ($data['status'] ?? ''));
+        $detailsStatus = strtoupper((string) ($data['details']['status'] ?? ''));
+        $isImmediateFailure = in_array($detailsStatus, ['FAILED', 'FAIL', 'REJECTED', 'CANCELLED', 'TIMEOUT', 'ERROR'], true);
 
-        if (!$response->successful() || $statusField !== 'OK') {
-            $errorMsg = $data['message'] ?? (is_string($data['details'] ?? null) ? $data['details'] : null) ?? $response->body() ?: "HTTP {$response->status()}";
+        if (!$response->successful() || $statusField !== 'OK' || $isImmediateFailure) {
+            $errorMsg = $data['details']['reason']
+                ?? $data['details']['message']
+                ?? $data['message']
+                ?? (is_string($data['details'] ?? null) ? $data['details'] : null)
+                ?? $response->body()
+                ?: "HTTP {$response->status()}";
             if (is_array($errorMsg)) {
                 $errorMsg = json_encode($errorMsg);
             }
@@ -323,7 +330,7 @@ class NexumPayService
                 'response'    => $data ?? $response->body(),
             ]);
 
-            throw new Exception('NexumPay payment request failed: ' . $errorMsg);
+            throw new Exception('Payment request could not be completed: ' . $errorMsg);
         }
 
         return [
@@ -387,12 +394,27 @@ class NexumPayService
             ]);
         }
 
+        $data = $response->json() ?? [];
+
         if (!$response->successful()) {
             Log::warning('NexumPay: transaction_status returned non-200', [
                 'client_ref'  => $clientRef,
                 'http_status' => $response->status(),
                 'body'        => $response->body(),
             ]);
+
+            $outerErrStatus = strtoupper((string) ($data['status'] ?? ''));
+            $outerErrMsg = (string) ($data['message'] ?? (is_string($data['details'] ?? null) ? $data['details'] : ''));
+
+            if (in_array($outerErrStatus, ['FAIL', 'FAILED', 'ERROR', 'REJECTED'], true)) {
+                return [
+                    'status'   => $data['status'] ?? 'Fail',
+                    'message'  => $outerErrMsg ?: 'Payment could not be completed on the Mobile Money network.',
+                    'tx_state' => 'FAILED',
+                    'details'  => is_array($data['details'] ?? null) ? $data['details'] : ['client_ref' => $clientRef, 'status' => 'FAILED'],
+                    'raw'      => $data,
+                ];
+            }
 
             return [
                 'status'   => 'PENDING',
@@ -401,16 +423,19 @@ class NexumPayService
             ];
         }
 
-        $data    = $response->json() ?? [];
-        $details = $data['details'] ?? [];
+        $details = is_array($data['details'] ?? null) ? $data['details'] : [];
+        $outerStatus = strtoupper((string) ($data['status'] ?? ''));
 
         // NexumPay returns details.status as 'PENDING', 'SUCCESS', or 'FAILED'
-        $rawTxStatus = strtoupper((string) ($details['status'] ?? $data['transaction_status'] ?? 'PENDING'));
+        $rawTxStatus = strtoupper((string) ($details['status'] ?? $data['transaction_status'] ?? ''));
 
         $normalized = 'PENDING';
         if (in_array($rawTxStatus, ['SUCCESS', 'SUCCESSFUL', 'COMPLETED'], true)) {
             $normalized = 'SUCCESSFUL';
-        } elseif (in_array($rawTxStatus, ['FAILED', 'FAIL', 'REJECTED', 'CANCELLED', 'TIMEOUT'], true)) {
+        } elseif (
+            in_array($rawTxStatus, ['FAILED', 'FAIL', 'REJECTED', 'CANCELLED', 'CANCELED', 'TIMEOUT', 'ERROR'], true)
+            || ($rawTxStatus === '' && in_array($outerStatus, ['FAIL', 'FAILED', 'ERROR', 'REJECTED'], true))
+        ) {
             $normalized = 'FAILED';
         }
 

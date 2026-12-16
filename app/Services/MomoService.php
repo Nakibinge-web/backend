@@ -150,7 +150,7 @@ class MomoService
         string $phone,
         string $externalId,
         string $payerMessage = 'Subscription Payment',
-        string $payeeNote = 'StockPro Service'
+        string $payeeNote = 'Catalog Plus Service'
     ): array {
         $token = $this->getAccessToken();
         $msisdn = $this->formatMsisdn($phone);

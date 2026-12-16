@@ -12,7 +12,9 @@ use Illuminate\Support\Facades\Crypt;
 use App\Jobs\ProcessNexumPayPaymentJob;
 use App\Models\NexumPayTransaction;
 use App\Models\Tenant;
+use App\Services\AuditLogService;
 use App\Services\NexumPayService;
+use App\Services\SubscriptionService;
 use Exception;
 
 class NexumPayController extends Controller
@@ -174,7 +176,7 @@ class NexumPayController extends Controller
             }
         }
 
-        $narration = "StockPro {$plan['name']} (" . ucfirst($cycle) . ")";
+        $narration = "Catalog Plus {$plan['name']} (" . ucfirst($cycle) . ")";
 
         // Persist transaction record in nexumpay_transactions table
         $transaction = null;
@@ -231,34 +233,37 @@ class NexumPayController extends Controller
         $isSimulation = !$this->nexumPay->isConfigured();
 
         try {
-            ProcessNexumPayPaymentJob::dispatch(array_merge($cachedRecord, [
+            // Execute initiation synchronously so USSD prompts push immediately and gateway errors fail fast
+            ProcessNexumPayPaymentJob::dispatchSync(array_merge($cachedRecord, [
                 'phone_number' => $localPhone,
                 'narration'    => $narration,
             ]), 'initiate');
 
-            // If running on sync queue and the job immediately marked it FAILED, return 400
             $latestTx = $transaction?->fresh();
             $latestCache = $this->getCachedTransaction($referenceId);
             $latestStatus = strtoupper((string) ($latestTx?->status ?? $latestCache['status'] ?? 'PENDING'));
 
-            if ($latestStatus === 'FAILED') {
-                $failMsg = $latestTx?->failure_reason ?? $latestCache['failure_reason'] ?? 'Payment initiation failed.';
+            if (in_array($latestStatus, ['FAILED', 'FAIL', 'REJECTED', 'TIMEOUT', 'CANCELLED'], true)) {
+                $rawReason = $latestTx?->failure_reason ?? $latestCache['failure_reason'] ?? 'Unable to initiate your Mobile Money payment.';
+                $userMessage = $this->formatUserFailureMessage($rawReason);
+
                 return response()->json([
                     'success'      => false,
-                    'message'      => $failMsg,
+                    'message'      => $userMessage,
                     'reference_id' => $referenceId,
                     'client_ref'   => $clientRef,
                     'status'       => 'FAILED',
+                    'transaction'  => $this->formatTransactionPayload($latestTx, $latestCache),
                 ], 400);
             }
 
             return response()->json([
                 'success'        => true,
-                'queued'         => true,
+                'queued'         => false,
                 'gateway'        => 'NexumPay',
                 'mode'           => $isSimulation ? 'simulation' : 'live',
                 'message'        => $isSimulation
-                    ? "Simulation mode: Payment request queued for {$localPhone}. Use the simulator controls or wait for confirmation."
+                    ? "Simulation mode: Payment request sent for {$localPhone}. Use the simulator controls or wait for confirmation."
                     : "Payment prompt sent to {$localPhone}. Enter your Mobile Money PIN to complete payment.",
                 'reference_id'   => $referenceId,
                 'client_ref'     => $clientRef,
@@ -271,7 +276,7 @@ class NexumPayController extends Controller
                 'plan_id'        => $plan['id'],
                 'plan_name'      => $plan['name'],
                 'billing_cycle'  => $cycle,
-                'poll_interval'  => 3000,
+                'poll_interval'  => 2500,
             ], 200);
 
         } catch (Exception $e) {
@@ -293,9 +298,11 @@ class NexumPayController extends Controller
             $cachedRecord['failure_reason'] = $e->getMessage();
             $this->saveCachedTransaction($referenceId, $clientRef, $cachedRecord);
 
+            $this->logFailedPaymentAudit($transaction?->fresh(), $cachedRecord, $e->getMessage());
+
             return response()->json([
                 'success'      => false,
-                'message'      => $e->getMessage(),
+                'message'      => $this->formatUserFailureMessage($e->getMessage()),
                 'reference_id' => $referenceId,
                 'client_ref'   => $clientRef,
                 'status'       => 'FAILED',
@@ -392,8 +399,10 @@ class NexumPayController extends Controller
                 } else {
                     $chargeAmount = !empty($details['amount']) ? number_format((float) $details['amount']) : null;
                     $phone = $transaction?->phone_number ?? $cached['customer_phone'] ?? 'your phone';
-                    $reason = "Payment was declined or cancelled on {$phone}" . ($chargeAmount ? " (Total requested: UGX {$chargeAmount})" : "") . ". Please confirm you have sufficient Mobile Money balance (including telecom fees) and approve the USSD prompt with your PIN.";
+                    $reason = "Payment failed or was declined on {$phone}" . ($chargeAmount ? " (UGX {$chargeAmount})" : "") . ". Please check your Mobile Money balance and try again later.";
                 }
+
+                $reason = $this->formatUserFailureMessage($reason);
 
                 if ($transaction) {
                     $transaction->update([
@@ -409,9 +418,12 @@ class NexumPayController extends Controller
                     $this->saveCachedTransaction($cached['reference_id'], $clientRef, $cached);
                 }
 
+                $this->logFailedPaymentAudit($transaction?->fresh(), $cached, $reason);
+
                 return response()->json([
                     'success'     => true,
                     'status'      => 'FAILED',
+                    'message'     => $reason,
                     'transaction' => $this->formatTransactionPayload($transaction?->fresh(), $cached, $details),
                 ]);
             }
@@ -473,7 +485,7 @@ class NexumPayController extends Controller
                 ]);
             }
 
-            $reason = 'Customer cancelled the Mobile Money PIN prompt on their phone.';
+            $reason = $this->formatUserFailureMessage('Payment was declined or cancelled on your phone.');
             if ($transaction) {
                 try {
                     $transaction->update([
@@ -488,20 +500,23 @@ class NexumPayController extends Controller
                 $this->saveCachedTransaction($referenceId, $clientRef, $cached);
             }
 
+            $this->logFailedPaymentAudit($transaction?->fresh(), $cached, $reason);
+
             return response()->json([
                 'success'     => true,
                 'status'      => 'FAILED',
+                'message'     => $reason,
                 'transaction' => $this->formatTransactionPayload($transaction?->fresh(), $cached),
             ]);
         }
 
         // Default: Approve (SUCCESSFUL)
         $simulatedDetails = [
-            'business_name'    => 'StockPro Business Wallet',
+            'business_name'    => 'Catalog Plus Business Wallet',
             'source_mobile'    => $transaction?->msisdn ?? ($cached['msisdn'] ?? ''),
             'status'           => 'SUCCESS',
             'amount'           => number_format((float) ($transaction?->amount ?? $cached['amount'] ?? 0), 2, '.', ''),
-            'narration'        => $transaction?->narration ?? 'StockPro Subscription',
+            'narration'        => $transaction?->narration ?? 'Catalog Plus Subscription',
             'transaction_date' => now()->format('Y-m-d H:i:s'),
             'internal_ref'     => $internalRef,
             'client_ref'       => $clientRef,
@@ -534,6 +549,77 @@ class NexumPayController extends Controller
             'success'     => true,
             'status'      => 'SUCCESSFUL',
             'transaction' => $this->formatTransactionPayload($transaction, $cached, $simulatedDetails, $tenant),
+        ]);
+    }
+
+    /**
+     * POST /api/nexumpay/fail/{reference}
+     * Marks an unresolved PENDING transaction as FAILED/TIMEOUT (e.g. USSD prompt timed out)
+     * so the failure is permanently visible to developers. Never overwrites SUCCESSFUL transactions.
+     */
+    public function markFailed(Request $request, string $reference)
+    {
+        $transaction = null;
+        try {
+            $transaction = NexumPayTransaction::where('reference_id', $reference)
+                ->orWhere('client_ref', $reference)
+                ->first();
+        } catch (Exception $e) {}
+
+        $cached = $this->getCachedTransaction($reference);
+
+        if (!$transaction && !$cached) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Transaction reference not found.',
+            ], 404);
+        }
+
+        $currentStatus = strtoupper((string) ($transaction?->status ?? $cached['status'] ?? 'PENDING'));
+        if (in_array($currentStatus, ['SUCCESSFUL', 'SUCCESS'], true)) {
+            $tenant = $this->resolveTenant($transaction, $cached);
+            return response()->json([
+                'success'     => true,
+                'status'      => 'SUCCESSFUL',
+                'transaction' => $this->formatTransactionPayload($transaction, $cached, [], $tenant),
+            ]);
+        }
+
+        $requestedStatus = strtoupper((string) $request->input('status', 'FAILED'));
+        $finalStatus = in_array($requestedStatus, ['FAILED', 'TIMEOUT', 'CANCELLED', 'REJECTED'], true)
+            ? $requestedStatus
+            : 'FAILED';
+
+        $reasonInput = trim((string) $request->input('reason', ''));
+        $reason = $this->formatUserFailureMessage(
+            $reasonInput !== '' ? $reasonInput : 'The Mobile Money payment timed out before confirmation.'
+        );
+
+        $clientRef   = $transaction?->client_ref ?? ($cached['client_ref'] ?? $reference);
+        $referenceId = $transaction?->reference_id ?? ($cached['reference_id'] ?? $reference);
+
+        if ($transaction && $transaction->isPending()) {
+            try {
+                $transaction->update([
+                    'status'         => $finalStatus,
+                    'failure_reason' => $reason,
+                ]);
+            } catch (Exception $e) {}
+        }
+
+        if ($cached && strtoupper((string) ($cached['status'] ?? 'PENDING')) === 'PENDING') {
+            $cached['status']         = $finalStatus;
+            $cached['failure_reason'] = $reason;
+            $this->saveCachedTransaction($referenceId, $clientRef, $cached);
+        }
+
+        $this->logFailedPaymentAudit($transaction?->fresh(), $cached, $reason);
+
+        return response()->json([
+            'success'     => true,
+            'status'      => $finalStatus,
+            'message'     => $reason,
+            'transaction' => $this->formatTransactionPayload($transaction?->fresh(), $cached),
         ]);
     }
 
@@ -590,7 +676,7 @@ class NexumPayController extends Controller
             'plan_name'      => $transaction?->plan_name ?? ($cached['plan_name'] ?? 'Starter Plan'),
             'billing_cycle'  => $transaction?->billing_cycle ?? ($cached['billing_cycle'] ?? 'monthly'),
             'amount'         => (float) ($transaction?->amount ?? ($cached['amount'] ?? 0)),
-            'narration'      => $transaction?->narration ?? 'StockPro Subscription',
+            'narration'      => $transaction?->narration ?? 'Catalog Plus Subscription',
         ];
 
         ProcessNexumPayPaymentJob::dispatch($jobPayload, 'webhook', $payload);
@@ -733,9 +819,12 @@ class NexumPayController extends Controller
             try {
                 $cacheKey = 'nexumpay_paid_sub_' . strtolower(trim($customerEmail));
                 $existingPaid = Cache::get($cacheKey);
+                $existingPlanSlug = SubscriptionService::slugForPlan((string) ($existingPaid['subscription_plan'] ?? ''));
+                $targetPlanSlug   = SubscriptionService::slugForPlan($planId) ?: $planId;
                 if (
                     is_array($existingPaid)
-                    && strtolower((string) ($existingPaid['subscription_plan'] ?? '')) === $planId
+                    && $existingPlanSlug !== null
+                    && $existingPlanSlug === $targetPlanSlug
                     && !empty($existingPaid['subscription_expires_at'])
                 ) {
                     $cachedExpiry = Carbon::parse($existingPaid['subscription_expires_at']);
@@ -808,6 +897,56 @@ class NexumPayController extends Controller
                 'plan_limits'             => $tenant->plan_limits,
             ] : null,
         ];
+    }
+
+    protected function formatUserFailureMessage(?string $reason): string
+    {
+        $clean = trim((string) $reason);
+        if ($clean === '') {
+            return 'Payment failed. Please try again later.';
+        }
+
+        if (!preg_match('/try again later/i', $clean)) {
+            $clean = rtrim($clean, '. ') . '. Please try again later.';
+        }
+
+        return $clean;
+    }
+
+    protected function logFailedPaymentAudit(?NexumPayTransaction $transaction, ?array $cached, string $reason): void
+    {
+        try {
+            $customerName = $transaction?->customer_name ?? ($cached['customer_name'] ?? 'Customer');
+            $businessName = $transaction?->business_name ?? ($cached['business_name'] ?? '');
+            $planName     = $transaction?->plan_name ?? ($cached['plan_name'] ?? 'Subscription');
+            $amount       = (float) ($transaction?->amount ?? ($cached['amount'] ?? 0));
+            $phone        = $transaction?->phone_number ?? ($cached['customer_phone'] ?? '');
+
+            AuditLogService::log(
+                'payment.failed',
+                "Failed NexumPay payment of UGX " . number_format($amount) . " for {$planName} by {$customerName}" . ($businessName ? " ({$businessName})" : ''),
+                [
+                    'actor_id'    => $transaction?->user_id ?? ($cached['user_id'] ?? null),
+                    'tenant_id'   => $transaction?->tenant_id ?? ($cached['tenant_id'] ?? null),
+                    'target_type' => NexumPayTransaction::class,
+                    'target_id'   => $transaction?->id,
+                    'properties'  => [
+                        'gateway'        => 'nexumpay',
+                        'reference_id'   => $transaction?->reference_id ?? ($cached['reference_id'] ?? null),
+                        'client_ref'     => $transaction?->client_ref ?? ($cached['client_ref'] ?? null),
+                        'customer_name'  => $customerName,
+                        'customer_email' => $transaction?->customer_email ?? ($cached['customer_email'] ?? null),
+                        'phone'          => $phone,
+                        'plan_id'        => $transaction?->plan_id ?? ($cached['plan_id'] ?? null),
+                        'plan_name'      => $planName,
+                        'amount'         => $amount,
+                        'failure_reason' => $reason,
+                    ],
+                ]
+            );
+        } catch (Exception $e) {
+            // Never block payment flow on audit logging
+        }
     }
 
     protected function saveCachedTransaction(string $referenceId, string $clientRef, array $data): void

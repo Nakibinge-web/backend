@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\Invoice;
 use App\Models\Quotation;
+use App\Models\Scopes\TenantScope;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
@@ -78,8 +80,6 @@ class QuotationController extends Controller
         $tax         = floatval($validated['tax_amount'] ?? 0);
         $totalAmount = max(0, $subtotal - $discount + $tax);
 
-        $quotationNumber = $this->generateQuotationNumber();
-
         $items = array_map(function ($i) {
             $qty = floatval($i['quantity']);
             $price = floatval($i['price']);
@@ -92,25 +92,46 @@ class QuotationController extends Controller
             ];
         }, $validated['items']);
 
-        $quotation = Quotation::create([
-            'user_id'          => Auth::id(),
-            'customer_id'      => $validated['customer_id'] ?? null,
-            'quotation_number' => $quotationNumber,
-            'quotation_date'   => $validated['quotation_date'],
-            'valid_until'      => $validated['valid_until'] ?? null,
-            'customer_name'    => $validated['customer_name'],
-            'customer_phone'   => $validated['customer_phone'] ?? null,
-            'customer_email'   => $validated['customer_email'] ?? null,
-            'customer_address' => $validated['customer_address'] ?? null,
-            'subtotal'         => $subtotal,
-            'discount_amount'  => $discount,
-            'tax_amount'       => $tax,
-            'total_amount'     => $totalAmount,
-            'status'           => $validated['status'] ?? 'pending',
-            'items'            => $items,
-            'notes'            => $validated['notes'] ?? null,
-            'terms'            => $validated['terms'] ?? '1. Quotation valid for 14 days from issue date.' . "\n" . '2. Delivery terms to be agreed upon confirmation.' . "\n" . '3. Prices inclusive of relevant local taxes where applicable.',
-        ]);
+        $year     = date('y');
+        $nextYear = (int)$year + 1;
+        $prefix   = "QT/{$year}-{$nextYear}/";
+        $seq      = $this->nextSequenceForPrefix(Quotation::class, 'quotation_number', $prefix, false);
+
+        $quotation = null;
+        $maxAttempts = 10;
+
+        for ($attempt = 0; $attempt < $maxAttempts; $attempt++) {
+            $quotationNumber = $prefix . str_pad((string)$seq, 4, '0', STR_PAD_LEFT);
+            try {
+                $quotation = Quotation::create([
+                    'user_id'          => Auth::id(),
+                    'customer_id'      => $validated['customer_id'] ?? null,
+                    'quotation_number' => $quotationNumber,
+                    'quotation_date'   => $validated['quotation_date'],
+                    'valid_until'      => $validated['valid_until'] ?? null,
+                    'customer_name'    => $validated['customer_name'],
+                    'customer_phone'   => $validated['customer_phone'] ?? null,
+                    'customer_email'   => $validated['customer_email'] ?? null,
+                    'customer_address' => $validated['customer_address'] ?? null,
+                    'subtotal'         => $subtotal,
+                    'discount_amount'  => $discount,
+                    'tax_amount'       => $tax,
+                    'total_amount'     => $totalAmount,
+                    'status'           => $validated['status'] ?? 'pending',
+                    'items'            => $items,
+                    'notes'            => $validated['notes'] ?? null,
+                    'terms'            => $validated['terms'] ?? '1. Quotation valid for 14 days from issue date.' . "\n" . '2. Delivery terms to be agreed upon confirmation.' . "\n" . '3. Prices inclusive of relevant local taxes where applicable.',
+                ]);
+                break;
+            } catch (QueryException $e) {
+                if (!$this->isDuplicateKeyException($e) || $attempt === $maxAttempts - 1) {
+                    throw $e;
+                }
+                $tenantNext = $this->nextSequenceForPrefix(Quotation::class, 'quotation_number', $prefix, false);
+                $globalNext = $this->nextSequenceForPrefix(Quotation::class, 'quotation_number', $prefix, true);
+                $seq = max($seq + 1, $tenantNext, $globalNext);
+            }
+        }
 
         $quotation->load(['user:id,name,email', 'customer', 'tenant']);
 
@@ -212,33 +233,53 @@ class QuotationController extends Controller
         $year     = date('y');
         $nextYear = (int)$year + 1;
         $prefix   = "INV/{$year}-{$nextYear}/";
+        $seq      = $this->nextSequenceForPrefix(Invoice::class, 'invoice_number', $prefix, false);
 
-        $last = Invoice::where('invoice_number', 'like', $prefix . '%')
-            ->orderBy('id', 'desc')
-            ->value('invoice_number');
+        $invoice = null;
+        $invoiceNumber = '';
+        $maxAttempts = 10;
 
-        $seq = $last ? ((int)substr($last, strlen($prefix)) + 1) : 1;
-        $invoiceNumber = $prefix . str_pad($seq, 4, '0', STR_PAD_LEFT);
+        $tenant = Auth::user()?->tenant;
 
-        $invoice = Invoice::create([
-            'user_id'          => Auth::id(),
-            'invoice_number'   => $invoiceNumber,
-            'invoice_date'     => now()->toDateString(),
-            'due_date'         => $quotation->valid_until ?? now()->addDays(14)->toDateString(),
-            'source_ref'       => $quotation->quotation_number,
-            'customer_name'    => $quotation->customer_name,
-            'customer_phone'   => $quotation->customer_phone,
-            'customer_email'   => $quotation->customer_email,
-            'customer_address' => $quotation->customer_address,
-            'subtotal'         => $quotation->subtotal,
-            'discount_amount'  => $quotation->discount_amount,
-            'tax_amount'       => $quotation->tax_amount,
-            'total_amount'     => $quotation->total_amount,
-            'amount_paid'      => 0,
-            'payment_status'   => 'due',
-            'items'            => $quotation->items,
-            'notes'            => "Converted from Quotation {$quotation->quotation_number}. " . ($quotation->notes ?? ''),
-        ]);
+        for ($attempt = 0; $attempt < $maxAttempts; $attempt++) {
+            $invoiceNumber = $prefix . str_pad((string)$seq, 4, '0', STR_PAD_LEFT);
+            try {
+                $invoice = Invoice::create([
+                    'user_id'             => Auth::id(),
+                    'invoice_number'      => $invoiceNumber,
+                    'invoice_date'        => now()->toDateString(),
+                    'due_date'            => $quotation->valid_until ?? now()->addDays(14)->toDateString(),
+                    'source_ref'          => $quotation->quotation_number,
+                    'customer_name'       => $quotation->customer_name,
+                    'customer_phone'      => $quotation->customer_phone,
+                    'customer_email'      => $quotation->customer_email,
+                    'customer_address'    => $quotation->customer_address,
+                    'subtotal'            => $quotation->subtotal,
+                    'discount_amount'     => $quotation->discount_amount,
+                    'tax_amount'          => $quotation->tax_amount,
+                    'total_amount'        => $quotation->total_amount,
+                    'amount_paid'         => 0,
+                    'payment_status'      => 'due',
+                    'items'               => $quotation->items,
+                    'tin'                 => $tenant?->tin,
+                    'payment_terms'       => $tenant?->payment_terms,
+                    'bank_name'           => $tenant?->bank_name,
+                    'account_name'        => $tenant?->account_name,
+                    'account_number'      => $tenant?->account_number,
+                    'mobile_money_number' => $tenant?->mobile_money_number,
+                    'mobile_money_name'   => $tenant?->mobile_money_name,
+                    'notes'               => trim("Converted from Quotation {$quotation->quotation_number}. " . ($quotation->notes ?: ($tenant?->invoice_notes ?? ''))),
+                ]);
+                break;
+            } catch (QueryException $e) {
+                if (!$this->isDuplicateKeyException($e) || $attempt === $maxAttempts - 1) {
+                    throw $e;
+                }
+                $tenantNext = $this->nextSequenceForPrefix(Invoice::class, 'invoice_number', $prefix, false);
+                $globalNext = $this->nextSequenceForPrefix(Invoice::class, 'invoice_number', $prefix, true);
+                $seq = max($seq + 1, $tenantNext, $globalNext);
+            }
+        }
 
         $quotation->update(['status' => 'converted']);
 
@@ -271,25 +312,42 @@ class QuotationController extends Controller
         return response()->json(['success' => true, 'message' => 'Quotation deleted successfully.']);
     }
 
-    // ── Helper: generate quotation number ─────────────────────────────────────
+    // ── Helpers: sequence number generation & duplicate detection ─────────────
 
-    private function generateQuotationNumber(): string
+    private function nextSequenceForPrefix(string $modelClass, string $column, string $prefix, bool $includeAllTenants = false): int
     {
-        $year     = date('y');
-        $nextYear = (int)$year + 1;
-        $prefix   = "QT/{$year}-{$nextYear}/";
+        $query = $includeAllTenants
+            ? $modelClass::withoutGlobalScope(TenantScope::class)
+            : $modelClass::query();
 
-        $last = Quotation::where('quotation_number', 'like', $prefix . '%')
-            ->orderBy('id', 'desc')
-            ->value('quotation_number');
+        $numbers = $query
+            ->where($column, 'like', $prefix . '%')
+            ->pluck($column);
 
-        if ($last) {
-            $seq = (int)substr($last, strlen($prefix)) + 1;
-        } else {
-            $seq = 1;
+        $maxSeq = 0;
+        $prefixLen = strlen($prefix);
+
+        foreach ($numbers as $num) {
+            $suffix = substr((string)$num, $prefixLen);
+            if (is_numeric($suffix)) {
+                $val = (int)$suffix;
+                if ($val > $maxSeq) {
+                    $maxSeq = $val;
+                }
+            }
         }
 
-        return $prefix . str_pad($seq, 4, '0', STR_PAD_LEFT);
+        return $maxSeq + 1;
+    }
+
+    private function isDuplicateKeyException(QueryException $e): bool
+    {
+        $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
+        $driverCode = (int)($e->errorInfo[1] ?? 0);
+        $msg = strtolower($e->getMessage());
+
+        return $sqlState === '23000'
+            && ($driverCode === 1062 || $driverCode === 19 || str_contains($msg, 'duplicate') || str_contains($msg, 'unique'));
     }
 }
 

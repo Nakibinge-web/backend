@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Log;
 use App\Models\MomoTransaction;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\AuditLogService;
 use App\Services\MomoService;
 use Exception;
 
@@ -168,7 +169,7 @@ class MomoPaymentController extends Controller
             'momo_amount'    => $momoAmount,
             'momo_currency'  => $momoCurrency,
             'status'         => 'PENDING',
-            'payer_message'  => "StockPro {$plan['name']} Plan",
+            'payer_message'  => "Catalog Plus {$plan['name']} Plan",
             'payee_note'     => "Subscription for {$request->customer_name}",
         ]);
 
@@ -179,7 +180,7 @@ class MomoPaymentController extends Controller
                 $momoCurrency,
                 $request->phone,
                 $externalId,
-                "StockPro {$plan['name']} Plan",
+                "Catalog Plus {$plan['name']} Plan",
                 "Subscription {$externalId}"
             );
 
@@ -202,14 +203,39 @@ class MomoPaymentController extends Controller
                 'reference_id' => $referenceId,
             ]);
 
+            $reason = rtrim(trim($e->getMessage()), '. ') . '. Please try again later.';
+
             $transaction->update([
                 'status'         => 'FAILED',
-                'failure_reason' => $e->getMessage(),
+                'failure_reason' => $reason,
             ]);
+
+            try {
+                AuditLogService::log(
+                    'payment.failed',
+                    "Failed MTN MoMo payment of UGX " . number_format((float) $transaction->amount) . " for {$transaction->plan_name} by {$transaction->customer_name}",
+                    [
+                        'actor_id'    => $transaction->user_id,
+                        'tenant_id'   => $transaction->tenant_id,
+                        'target_type' => MomoTransaction::class,
+                        'target_id'   => $transaction->id,
+                        'properties'  => [
+                            'gateway'        => 'momo',
+                            'reference_id'   => $referenceId,
+                            'customer_name'  => $transaction->customer_name,
+                            'customer_email' => $transaction->customer_email,
+                            'phone'          => $transaction->customer_phone,
+                            'plan_id'        => $transaction->plan_id,
+                            'amount'         => (float) $transaction->amount,
+                            'failure_reason' => $reason,
+                        ],
+                    ]
+                );
+            } catch (Exception $ignore) {}
 
             return response()->json([
                 'success'      => false,
-                'message'      => 'Failed to initiate MTN MoMo transaction: ' . $e->getMessage(),
+                'message'      => 'Payment failed: ' . $reason,
                 'reference_id' => $referenceId,
                 'status'       => 'FAILED',
             ], 400);
@@ -261,11 +287,29 @@ class MomoPaymentController extends Controller
                 }
 
             } elseif (in_array($newStatus, ['FAILED', 'REJECTED', 'TIMEOUT'])) {
+                $reason = $momoData['reason'] ?? 'Payment was cancelled or rejected by user. Please try again later.';
                 $transaction->update([
                     'status'         => $newStatus,
-                    'failure_reason' => $momoData['reason'] ?? 'Payment was cancelled or rejected by user.',
+                    'failure_reason' => $reason,
                     'raw_response'   => $momoData,
                 ]);
+                try {
+                    AuditLogService::log(
+                        'payment.failed',
+                        "Failed MTN MoMo payment ({$newStatus}) of UGX " . number_format((float) $transaction->amount) . " for {$transaction->plan_name} by {$transaction->customer_name}",
+                        [
+                            'actor_id'    => $transaction->user_id,
+                            'tenant_id'   => $transaction->tenant_id,
+                            'target_type' => MomoTransaction::class,
+                            'target_id'   => $transaction->id,
+                            'properties'  => [
+                                'gateway'        => 'momo',
+                                'reference_id'   => $referenceId,
+                                'failure_reason' => $reason,
+                            ],
+                        ]
+                    );
+                } catch (Exception $ignore) {}
             }
 
             return response()->json([
@@ -332,12 +376,30 @@ class MomoPaymentController extends Controller
                 $this->handleSuccessfulSubscription($transaction);
             }
 
-        } elseif (in_array($incomingStatus, ['FAILED', 'REJECTED'])) {
+        } elseif (in_array($incomingStatus, ['FAILED', 'REJECTED', 'TIMEOUT'])) {
+            $reason = $payload['reason'] ?? 'Payment failed on network. Please try again later.';
             $transaction->update([
                 'status'          => $incomingStatus,
-                'failure_reason'  => $payload['reason'] ?? 'Payment failed on network.',
+                'failure_reason'  => $reason,
                 'webhook_payload' => $payload,
             ]);
+            try {
+                AuditLogService::log(
+                    'payment.failed',
+                    "Failed MTN MoMo webhook payment ({$incomingStatus}) of UGX " . number_format((float) $transaction->amount) . " for {$transaction->plan_name} by {$transaction->customer_name}",
+                    [
+                        'actor_id'    => $transaction->user_id,
+                        'tenant_id'   => $transaction->tenant_id,
+                        'target_type' => MomoTransaction::class,
+                        'target_id'   => $transaction->id,
+                        'properties'  => [
+                            'gateway'        => 'momo',
+                            'reference_id'   => $transaction->reference_id,
+                            'failure_reason' => $reason,
+                        ],
+                    ]
+                );
+            } catch (Exception $ignore) {}
         }
 
         return response()->json(['success' => true, 'message' => 'Webhook processed successfully.']);

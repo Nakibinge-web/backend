@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
+use App\Http\Middleware\ApiFloodProtection;
 use App\Jobs\SendPasswordResetOtpJob;
 use App\Mail\PasswordResetOtpMailable;
 use App\Models\PasswordResetOtp;
@@ -26,16 +27,53 @@ class AuthController extends Controller
 
     public function login(Request $request)
     {
+        $isApi = $request->wantsJson() || $request->isJson() || $request->expectsJson();
+
         // Accept 'login' (email or username) with backward-compat fallback to 'email'
         $loginValue = $request->input('login') ?? $request->input('email');
+        $loginNormalized = strtolower(trim((string) $loginValue));
+
+        $maxAttempts = max(1, (int) config('ratelimit.login_max_attempts', 5));
+        $lockoutSeconds = max(60, (int) config('ratelimit.login_lockout_seconds', 600));
+        $accountKey = $loginNormalized !== '' ? 'login:account:' . sha1($loginNormalized) : null;
+        $ipKey = 'login:ip:' . $request->ip();
+
+        // Enforce 10-minute lockout after 5 failed attempts BEFORE validation or DB queries
+        $lockoutRetryAfter = $this->getLoginLockoutRetryAfter($accountKey, $ipKey, $maxAttempts);
+        if ($lockoutRetryAfter > 0) {
+            return $this->loginLockoutResponse($isApi, $lockoutRetryAfter, $maxAttempts);
+        }
+
+        // Guard against high-rate malformed/422 login floods without interfering with the 5-attempt lockout
+        $burstMax = max($maxAttempts + 1, (int) config('ratelimit.login_burst_per_minute', 20));
+        $burstKey = 'login:burst:' . $request->ip();
+        if (RateLimiter::tooManyAttempts($burstKey, $burstMax)) {
+            $retryAfter = max(1, RateLimiter::availableIn($burstKey));
+            $waitLabel = ApiFloodProtection::formatWaitDuration($retryAfter);
+            $burstMessage = "Too many login requests. Please try again in {$waitLabel}.";
+
+            if ($isApi) {
+                return response()->json([
+                    'success'     => false,
+                    'code'        => 'TOO_MANY_REQUESTS',
+                    'message'     => $burstMessage,
+                    'retry_after' => $retryAfter,
+                ], 429)->withHeaders([
+                    'Retry-After'           => $retryAfter,
+                    'X-RateLimit-Limit'     => $burstMax,
+                    'X-RateLimit-Remaining' => 0,
+                ]);
+            }
+
+            throw ValidationException::withMessages(['login' => $burstMessage]);
+        }
+        RateLimiter::hit($burstKey, 60);
 
         $request->validate([
             'password' => 'required|string',
         ]);
 
-        $isApi = $request->wantsJson() || $request->isJson() || $request->expectsJson();
-
-        if (empty($loginValue)) {
+        if ($loginNormalized === '') {
             if ($isApi) {
                 return response()->json([
                     'success' => false,
@@ -47,38 +85,29 @@ class AuthController extends Controller
             ]);
         }
 
-        $key = 'login:' . $request->ip();
-
-        // Max 5 attempts per minute
-        if (RateLimiter::tooManyAttempts($key, 5)) {
-            $seconds = RateLimiter::availableIn($key);
-            if ($isApi) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "Too many login attempts. Please try again in {$seconds} seconds.",
-                ], 429);
-            }
-            throw ValidationException::withMessages([
-                'login' => "Too many login attempts. Please try again in {$seconds} seconds.",
-            ]);
-        }
-
-        // Normalize to lowercase for comparison
-        $loginNormalized = strtolower(trim($loginValue));
-
         // Look up by email or username so staff can log in with either identifier
         $user = User::where('email', $loginNormalized)
                     ->orWhere('username', $loginNormalized)
                     ->first();
 
         if (!$user || !Hash::check($request->password, $user->password)) {
-            RateLimiter::hit($key, 60);
+            $lockedSeconds = $this->recordFailedLoginAttempt($accountKey, $ipKey, $maxAttempts, $lockoutSeconds);
+            if ($lockedSeconds > 0) {
+                return $this->loginLockoutResponse($isApi, $lockedSeconds, $maxAttempts);
+            }
+
+            $attemptsUsed = max(RateLimiter::attempts($accountKey), RateLimiter::attempts($ipKey));
+            $remaining = max(0, $maxAttempts - $attemptsUsed);
 
             if ($isApi) {
                 return response()->json([
-                    'success' => false,
-                    'message' => 'The provided credentials do not match our records.',
-                ], 401);
+                    'success'            => false,
+                    'message'            => 'The provided credentials do not match our records.',
+                    'attempts_remaining' => $remaining,
+                ], 401)->withHeaders([
+                    'X-RateLimit-Limit'     => $maxAttempts,
+                    'X-RateLimit-Remaining' => $remaining,
+                ]);
             }
 
             return back()->withErrors([
@@ -88,7 +117,11 @@ class AuthController extends Controller
 
         // Credentials matched — check account status before creating a session
         if (isset($user->is_active) && !$user->is_active) {
-            RateLimiter::hit($key, 60);
+            $lockedSeconds = $this->recordFailedLoginAttempt($accountKey, $ipKey, $maxAttempts, $lockoutSeconds);
+            if ($lockedSeconds > 0) {
+                return $this->loginLockoutResponse($isApi, $lockedSeconds, $maxAttempts);
+            }
+
             if ($isApi) {
                 return response()->json([
                     'success' => false,
@@ -111,7 +144,8 @@ class AuthController extends Controller
         }
 
         if (!$user->hasRole('developer') && $tenant->isSubscriptionExpired()) {
-            RateLimiter::clear($key);
+            RateLimiter::clear($accountKey);
+            RateLimiter::clear($ipKey);
             $isOwner = $user->hasRole('owner');
             if ($isApi) {
                 return response()->json($tenant->subscriptionBlockedPayload($isOwner, true), 403);
@@ -121,7 +155,8 @@ class AuthController extends Controller
 
         // Account is active — log the user in and clear the rate limiter
         Auth::login($user);
-        RateLimiter::clear($key);
+        RateLimiter::clear($accountKey);
+        RateLimiter::clear($ipKey);
 
         if (!$isApi) {
             $request->session()->regenerate();
@@ -136,6 +171,83 @@ class AuthController extends Controller
             'user'    => $user,
             'token'   => $token,
             'message' => 'Login successful.',
+        ]);
+    }
+
+    /**
+     * Return remaining lockout seconds if either account or IP limiter is locked.
+     */
+    private function getLoginLockoutRetryAfter(?string $accountKey, string $ipKey, int $maxAttempts): int
+    {
+        $retryAfter = 0;
+
+        foreach (array_filter([$accountKey, $ipKey]) as $key) {
+            if (RateLimiter::tooManyAttempts($key, $maxAttempts)) {
+                $retryAfter = max($retryAfter, RateLimiter::availableIn($key));
+            }
+        }
+
+        return $retryAfter;
+    }
+
+    /**
+     * Record a failed login attempt on both account and IP keys.
+     * When the failure threshold (5 attempts) is reached, locks out for a full
+     * 10 minutes (600 seconds) starting immediately and returns the lockout seconds.
+     */
+    private function recordFailedLoginAttempt(
+        string $accountKey,
+        string $ipKey,
+        int $maxAttempts,
+        int $lockoutSeconds
+    ): int {
+        RateLimiter::hit($accountKey, $lockoutSeconds);
+        RateLimiter::hit($ipKey, $lockoutSeconds);
+
+        $locked = false;
+        foreach ([$accountKey, $ipKey] as $key) {
+            if (RateLimiter::tooManyAttempts($key, $maxAttempts)) {
+                $locked = true;
+                // Ensure the full lockout duration (10 minutes) starts from the 5th failed attempt
+                RateLimiter::clear($key);
+                for ($i = 0; $i < $maxAttempts; $i++) {
+                    RateLimiter::hit($key, $lockoutSeconds);
+                }
+            }
+        }
+
+        if (!$locked) {
+            return 0;
+        }
+
+        return max($lockoutSeconds, $this->getLoginLockoutRetryAfter($accountKey, $ipKey, $maxAttempts));
+    }
+
+    /**
+     * Build a standardized HTTP 429 lockout response for failed login brute-force attempts.
+     */
+    private function loginLockoutResponse(bool $isApi, int $retryAfterSeconds, int $maxAttempts)
+    {
+        $retryAfter = max(1, $retryAfterSeconds);
+        $waitLabel = ApiFloodProtection::formatWaitDuration($retryAfter);
+        $message = "Too many failed login attempts. Please try again in {$waitLabel}.";
+
+        if ($isApi) {
+            return response()->json([
+                'success'             => false,
+                'code'                => 'LOGIN_RATE_LIMITED',
+                'message'             => $message,
+                'retry_after'         => $retryAfter,
+                'retry_after_minutes' => (int) ceil($retryAfter / 60),
+            ], 429)->withHeaders([
+                'Retry-After'           => $retryAfter,
+                'X-RateLimit-Limit'     => $maxAttempts,
+                'X-RateLimit-Remaining' => 0,
+            ]);
+        }
+
+        throw ValidationException::withMessages([
+            'login' => $message,
         ]);
     }
 
@@ -157,7 +269,7 @@ class AuthController extends Controller
 
         $logoRule = 'nullable';
         if ($request->hasFile('logo')) {
-            $logoRule = 'file|mimes:jpeg,png,jpg,gif,svg,webp|max:5120';
+            $logoRule = 'file|mimes:jpeg,png,jpg,gif,svg,webp|max:2048';
         } elseif ($request->filled('logo') && is_string($request->logo)) {
             $logoRule = ['string', 'regex:/^data:image\/(jpeg|png|jpg|gif|svg\+xml|webp);base64,/i'];
         }
@@ -197,8 +309,15 @@ class AuthController extends Controller
         }
 
         $logoPath = null;
+        $logoData = null;
         if ($request->hasFile('logo') && $request->file('logo')->isValid()) {
-            $logoPath = $request->file('logo')->store('logos', 'public');
+            $uploadedLogo = $request->file('logo');
+            $logoPath = $uploadedLogo->store('logos', 'public');
+            $rawBytes = @file_get_contents($uploadedLogo->getRealPath());
+            if ($rawBytes !== false && strlen($rawBytes) > 0 && strlen($rawBytes) <= 2 * 1024 * 1024) {
+                $mime = $uploadedLogo->getMimeType() ?: 'image/png';
+                $logoData = 'data:' . $mime . ';base64,' . base64_encode($rawBytes);
+            }
         } elseif ($request->filled('logo') && is_string($request->logo)) {
             $allowedExtensions = [
                 'jpeg'    => 'jpg',
@@ -217,12 +336,19 @@ class AuthController extends Controller
                     $base64Data = substr($request->logo, strpos($request->logo, ',') + 1);
                     $decoded = base64_decode($base64Data, true);
 
-                    // Verify valid decoded binary data within 5MB limit
-                    if ($decoded !== false && strlen($decoded) > 0 && strlen($decoded) <= 5242880) {
-                        $fileName = 'logos/' . \Illuminate\Support\Str::random(40) . '.' . $ext;
-                        \Illuminate\Support\Facades\Storage::disk('public')->put($fileName, $decoded);
-                        $logoPath = $fileName;
+                    // Verify valid decoded binary data within 2MB limit
+                    if ($decoded === false || strlen($decoded) === 0 || strlen($decoded) > 2 * 1024 * 1024) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Logo image must not exceed 2MB.',
+                            'errors'  => ['logo' => ['Logo image must not exceed 2MB.']],
+                        ], 422);
                     }
+
+                    $fileName = 'logos/' . \Illuminate\Support\Str::random(40) . '.' . $ext;
+                    \Illuminate\Support\Facades\Storage::disk('public')->put($fileName, $decoded);
+                    $logoPath = $fileName;
+                    $logoData = $request->logo;
                 }
             }
         }
@@ -255,6 +381,7 @@ class AuthController extends Controller
             'phone'     => $request->phone,
             'address'   => $request->address,
             'logo_path' => $logoPath,
+            'logo_data' => $logoData,
         ];
 
         if ($paidSub) {

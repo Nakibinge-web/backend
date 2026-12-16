@@ -14,7 +14,7 @@
     <div class="container">
         <div class="header">
             <h2>{{ str_replace('_', ' ', ucfirst($reportType)) }}</h2>
-            <p>{{ $periodStart }} to {{ $periodEnd }}</p>
+            <p>{{ !empty($periodStart) && $periodStart !== 'N/A' ? \Carbon\Carbon::parse($periodStart)->format('d/m/y') : 'N/A' }}@if(!empty($periodEnd) && $periodEnd !== 'N/A' && $periodEnd !== $periodStart) to {{ \Carbon\Carbon::parse($periodEnd)->format('d/m/y') }}@endif</p>
         </div>
         <div class="content">
             <p>Your automated report is ready.</p>

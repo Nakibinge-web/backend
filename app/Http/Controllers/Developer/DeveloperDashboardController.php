@@ -66,6 +66,9 @@ class DeveloperDashboardController extends Controller
             ->limit(6)
             ->get();
 
+        // Payment attempts & failed payment telemetry
+        $paymentStats = DeveloperPaymentController::getDashboardPaymentStats(6);
+
         return response()->json([
             'success' => true,
             'data'    => [
@@ -81,14 +84,16 @@ class DeveloperDashboardController extends Controller
                     'trialing'  => $trialingSubscriptions,
                     'expired'   => $expiredSubscriptions,
                 ],
+                'payments' => $paymentStats['summary'],
                 'telemetry_24h' => [
                     'total_requests' => $requests24h,
                     'errors'         => $errors24h,
                     'slow_requests'  => $slow24h,
                     'avg_latency_ms' => $avgDuration24h,
                 ],
-                'recent_errors'   => $recentErrors,
-                'recent_activity' => $recentActivity,
+                'recent_errors'          => $recentErrors,
+                'recent_activity'        => $recentActivity,
+                'recent_failed_payments' => $paymentStats['recent_failed_payments'],
             ],
         ]);
     }

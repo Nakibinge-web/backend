@@ -35,7 +35,8 @@ class ReportDeliveryService
             'monthly_purchases' => 'Monthly Purchases Report',
         ];
         $typeName = $typeNames[$preference->report_type] ?? ucwords(str_replace('_', ' ', $preference->report_type));
-        $title = "{$typeName} ({$periodStart})";
+        $formattedPeriodStart = $periodStart !== 'N/A' ? Carbon::parse($periodStart)->format('d/m/y') : 'N/A';
+        $title = "{$typeName} ({$formattedPeriodStart})";
 
         // Always save to database
         $report = GeneratedReport::create([

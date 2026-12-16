@@ -3,10 +3,11 @@
 namespace App\Http\Controllers;
 
 use App\Models\Invoice;
+use App\Models\Scopes\TenantScope;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Str;
 
 class InvoiceController extends Controller
 {
@@ -54,6 +55,13 @@ class InvoiceController extends Controller
             'amount_paid'      => 'nullable|numeric|min:0',
             'payment_status'   => 'nullable|in:paid,partial,due',
             'notes'            => 'nullable|string|max:2000',
+            'tin'                 => 'nullable|string|max:100',
+            'payment_terms'       => 'nullable|string|max:255',
+            'bank_name'           => 'nullable|string|max:255',
+            'account_name'        => 'nullable|string|max:255',
+            'account_number'      => 'nullable|string|max:255',
+            'mobile_money_number' => 'nullable|string|max:100',
+            'mobile_money_name'   => 'nullable|string|max:255',
         ]);
 
         // Calculate subtotal from items
@@ -70,9 +78,6 @@ class InvoiceController extends Controller
         // Derive payment status if not explicitly provided
         $paymentStatus = $validated['payment_status'] ?? ($amountPaid >= $totalAmount ? 'paid' : ($amountPaid > 0 ? 'partial' : 'due'));
 
-        // Generate a unique invoice number
-        $invoiceNumber = $this->generateInvoiceNumber();
-
         // Normalise each item's subtotal
         $items = array_map(function ($i) {
             $qty = floatval($i['quantity']);
@@ -85,25 +90,53 @@ class InvoiceController extends Controller
             ];
         }, $validated['items']);
 
-        $invoice = Invoice::create([
-            'user_id'          => Auth::id(),
-            'invoice_number'   => $invoiceNumber,
-            'invoice_date'     => $validated['invoice_date'],
-            'due_date'         => $validated['due_date'] ?? $validated['invoice_date'],
-            'source_ref'       => $validated['source_ref'] ?? null,
-            'customer_name'    => $validated['customer_name'],
-            'customer_phone'   => $validated['customer_phone'] ?? null,
-            'customer_email'   => $validated['customer_email'] ?? null,
-            'customer_address' => $validated['customer_address'] ?? null,
-            'subtotal'         => $subtotal,
-            'discount_amount'  => $discount,
-            'tax_amount'       => $tax,
-            'total_amount'     => $totalAmount,
-            'amount_paid'      => $amountPaid,
-            'payment_status'   => $paymentStatus,
-            'items'            => $items,
-            'notes'            => $validated['notes'] ?? null,
-        ]);
+        $year     = date('y');
+        $nextYear = (int)$year + 1;
+        $prefix   = "INV/{$year}-{$nextYear}/";
+        $seq      = $this->nextSequenceForPrefix($prefix, false);
+
+        $invoice = null;
+        $maxAttempts = 10;
+
+        for ($attempt = 0; $attempt < $maxAttempts; $attempt++) {
+            $invoiceNumber = $prefix . str_pad((string)$seq, 4, '0', STR_PAD_LEFT);
+            try {
+                $invoice = Invoice::create([
+                    'user_id'          => Auth::id(),
+                    'invoice_number'   => $invoiceNumber,
+                    'invoice_date'     => $validated['invoice_date'],
+                    'due_date'         => $validated['due_date'] ?? $validated['invoice_date'],
+                    'source_ref'       => $validated['source_ref'] ?? null,
+                    'customer_name'    => $validated['customer_name'],
+                    'customer_phone'   => $validated['customer_phone'] ?? null,
+                    'customer_email'   => $validated['customer_email'] ?? null,
+                    'customer_address' => $validated['customer_address'] ?? null,
+                    'subtotal'         => $subtotal,
+                    'discount_amount'  => $discount,
+                    'tax_amount'       => $tax,
+                    'total_amount'     => $totalAmount,
+                    'amount_paid'      => $amountPaid,
+                    'payment_status'   => $paymentStatus,
+                    'items'            => $items,
+                    'notes'            => $validated['notes'] ?? null,
+                    'tin'                 => $validated['tin'] ?? null,
+                    'payment_terms'       => $validated['payment_terms'] ?? null,
+                    'bank_name'           => $validated['bank_name'] ?? null,
+                    'account_name'        => $validated['account_name'] ?? null,
+                    'account_number'      => $validated['account_number'] ?? null,
+                    'mobile_money_number' => $validated['mobile_money_number'] ?? null,
+                    'mobile_money_name'   => $validated['mobile_money_name'] ?? null,
+                ]);
+                break;
+            } catch (QueryException $e) {
+                if (!$this->isDuplicateKeyException($e) || $attempt === $maxAttempts - 1) {
+                    throw $e;
+                }
+                $tenantNext = $this->nextSequenceForPrefix($prefix, false);
+                $globalNext = $this->nextSequenceForPrefix($prefix, true);
+                $seq = max($seq + 1, $tenantNext, $globalNext);
+            }
+        }
 
         $invoice->load(['user:id,name,email', 'tenant']);
 
@@ -158,6 +191,13 @@ class InvoiceController extends Controller
             'amount_paid'      => 'nullable|numeric|min:0',
             'payment_status'   => 'nullable|in:paid,partial,due',
             'notes'            => 'nullable|string|max:2000',
+            'tin'                 => 'nullable|string|max:100',
+            'payment_terms'       => 'nullable|string|max:255',
+            'bank_name'           => 'nullable|string|max:255',
+            'account_name'        => 'nullable|string|max:255',
+            'account_number'      => 'nullable|string|max:255',
+            'mobile_money_number' => 'nullable|string|max:100',
+            'mobile_money_name'   => 'nullable|string|max:255',
         ]);
 
         if (!empty($validated['items'])) {
@@ -204,23 +244,39 @@ class InvoiceController extends Controller
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private function generateInvoiceNumber(): string
+    private function nextSequenceForPrefix(string $prefix, bool $includeAllTenants = false): int
     {
-        $year  = date('y');
-        $nextYear = (int)$year + 1;
-        $prefix = "INV/{$year}-{$nextYear}/";
+        $query = $includeAllTenants
+            ? Invoice::withoutGlobalScope(TenantScope::class)
+            : Invoice::query();
 
-        // Find the highest existing number for this financial year prefix
-        $last = Invoice::where('invoice_number', 'like', $prefix . '%')
-            ->orderBy('id', 'desc')
-            ->value('invoice_number');
+        $numbers = $query
+            ->where('invoice_number', 'like', $prefix . '%')
+            ->pluck('invoice_number');
 
-        if ($last) {
-            $seq = (int) substr($last, strlen($prefix)) + 1;
-        } else {
-            $seq = 1;
+        $maxSeq = 0;
+        $prefixLen = strlen($prefix);
+
+        foreach ($numbers as $num) {
+            $suffix = substr((string)$num, $prefixLen);
+            if (is_numeric($suffix)) {
+                $val = (int)$suffix;
+                if ($val > $maxSeq) {
+                    $maxSeq = $val;
+                }
+            }
         }
 
-        return $prefix . str_pad($seq, 4, '0', STR_PAD_LEFT);
+        return $maxSeq + 1;
+    }
+
+    private function isDuplicateKeyException(QueryException $e): bool
+    {
+        $sqlState = (string)($e->errorInfo[0] ?? $e->getCode());
+        $driverCode = (int)($e->errorInfo[1] ?? 0);
+        $msg = strtolower($e->getMessage());
+
+        return $sqlState === '23000'
+            && ($driverCode === 1062 || $driverCode === 19 || str_contains($msg, 'duplicate') || str_contains($msg, 'unique'));
     }
 }

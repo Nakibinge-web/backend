@@ -25,7 +25,7 @@ class PasswordResetOtpMailable extends Mailable
 
     public function build()
     {
-        return $this->subject("StockPro Password Reset OTP — {$this->tenantName}")
+        return $this->subject("Catalog Plus Password Reset OTP — {$this->tenantName}")
                     ->view('emails.password-reset-otp');
     }
 }

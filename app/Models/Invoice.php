@@ -29,6 +29,13 @@ class Invoice extends Model
         'payment_status',
         'items',
         'notes',
+        'tin',
+        'payment_terms',
+        'bank_name',
+        'account_name',
+        'account_number',
+        'mobile_money_number',
+        'mobile_money_name',
     ];
 
     protected $casts = [

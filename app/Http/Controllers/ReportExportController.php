@@ -4,12 +4,14 @@ namespace App\Http\Controllers;
 
 use App\Models\GeneratedReport;
 use App\Services\ReportService;
+use App\Services\SimpleXlsxBuilder;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
 use PhpOffice\PhpWord\PhpWord;
 use PhpOffice\PhpWord\IOFactory;
+use PhpOffice\PhpWord\Settings as PhpWordSettings;
 use Carbon\Carbon;
 
 class ReportExportController extends Controller
@@ -41,14 +43,14 @@ class ReportExportController extends Controller
     }
 
     /**
-     * Export a stored generated report as PDF or Word
+     * Export a stored generated report as PDF, Word, or Excel
      */
     public function exportGeneratedReport(Request $request, int $id)
     {
         $this->authorizeReportAccess();
 
         $validated = $request->validate([
-            'format' => 'required|in:pdf,docx',
+            'format' => 'required|in:pdf,docx,xlsx',
         ]);
 
         $report = GeneratedReport::findOrFail($id);
@@ -56,11 +58,7 @@ class ReportExportController extends Controller
 
         $fileName = $this->generateFileName($report->report_type, $report->generated_at, $format);
 
-        if ($format === 'pdf') {
-            return $this->exportAsPdf($report, $fileName);
-        }
-
-        return $this->exportAsWord($report, $fileName);
+        return $this->exportReportByFormat($report, $fileName, $format);
     }
 
     /**
@@ -71,25 +69,46 @@ class ReportExportController extends Controller
         $this->authorizeReportAccess();
 
         $validated = $request->validate([
-            'format' => 'required|in:pdf,docx',
+            'format' => 'required|in:pdf,docx,xlsx',
         ]);
 
         $format = $validated['format'];
         $reportData = $this->reportService->getOverviewReport();
 
-        $fileName = $this->generateFileName("business_overview", now(), $format);
+        $fileName = $this->generateFileName('business_overview', now(), $format);
 
         $report = (object) [
-            'report_type' => "business_overview",
+            'report_type' => 'business_overview',
             'generated_at' => now(),
             'data' => $reportData,
         ];
 
-        if ($format === 'pdf') {
-            return $this->exportAsPdf($report, $fileName);
-        }
+        return $this->exportReportByFormat($report, $fileName, $format);
+    }
 
-        return $this->exportAsWord($report, $fileName);
+    /**
+     * Generate and export a sold items report on-demand
+     */
+    public function exportSoldItemsReport(Request $request)
+    {
+        $this->authorizeReportAccess();
+
+        $validated = $request->validate([
+            'format' => 'required|in:pdf,docx,xlsx',
+        ]);
+
+        $format = $validated['format'];
+        $reportData = $this->reportService->getSoldItemsReport();
+
+        $fileName = $this->generateFileName('sold_items', now(), $format);
+
+        $report = (object) [
+            'report_type' => 'sold_items',
+            'generated_at' => now(),
+            'data' => $reportData,
+        ];
+
+        return $this->exportReportByFormat($report, $fileName, $format);
     }
 
     /**
@@ -100,8 +119,8 @@ class ReportExportController extends Controller
         $this->authorizeReportAccess();
 
         $validated = $request->validate([
-            'report_type' => 'required|in:daily,weekly,monthly,yearly',
-            'format' => 'required|in:pdf,docx',
+            'report_type' => 'required|in:all,daily,weekly,monthly,yearly',
+            'format' => 'required|in:pdf,docx,xlsx',
             'date' => 'required_if:report_type,daily,weekly|date',
             'month' => 'required_if:report_type,monthly|date_format:Y-m',
             'year' => 'required_if:report_type,yearly|integer|min:2020|max:2100',
@@ -112,25 +131,23 @@ class ReportExportController extends Controller
 
         // Generate report data based on type
         $reportData = match ($reportType) {
+            'all' => $this->reportService->getAllSalesReport(),
             'daily' => $this->reportService->getDailySalesReport($validated['date']),
             'weekly' => $this->reportService->getWeeklySalesReport($validated['date']),
             'monthly' => $this->reportService->getMonthlySalesReport($validated['month']),
             'yearly' => $this->reportService->getYearlySalesReport((int)$validated['year']),
         };
 
-        $fileName = $this->generateFileName("sales_{$reportType}", now(), $format);
+        $typeSlug = $reportType === 'all' ? 'sales' : "sales_{$reportType}";
+        $fileName = $this->generateFileName($typeSlug, now(), $format);
 
         $report = (object) [
-            'report_type' => "sales_{$reportType}",
+            'report_type' => $typeSlug,
             'generated_at' => now(),
             'data' => $reportData,
         ];
 
-        if ($format === 'pdf') {
-            return $this->exportAsPdf($report, $fileName);
-        }
-
-        return $this->exportAsWord($report, $fileName);
+        return $this->exportReportByFormat($report, $fileName, $format);
     }
 
     /**
@@ -141,8 +158,8 @@ class ReportExportController extends Controller
         $this->authorizeReportAccess();
 
         $validated = $request->validate([
-            'report_type' => 'required|in:daily,monthly',
-            'format' => 'required|in:pdf,docx',
+            'report_type' => 'required|in:all,daily,monthly',
+            'format' => 'required|in:pdf,docx,xlsx',
             'date' => 'required_if:report_type,daily|date',
             'month' => 'required_if:report_type,monthly|date_format:Y-m',
         ]);
@@ -152,23 +169,33 @@ class ReportExportController extends Controller
 
         // Generate report data based on type
         $reportData = match ($reportType) {
+            'all' => $this->reportService->getAllPurchasesReport(),
             'daily' => $this->reportService->getDailyPurchasesReport($validated['date']),
             'monthly' => $this->reportService->getMonthlyPurchasesReport($validated['month']),
         };
 
-        $fileName = $this->generateFileName("purchases_{$reportType}", now(), $format);
+        $typeSlug = $reportType === 'all' ? 'purchases' : "purchases_{$reportType}";
+        $fileName = $this->generateFileName($typeSlug, now(), $format);
 
         $report = (object) [
-            'report_type' => "purchases_{$reportType}",
+            'report_type' => $typeSlug,
             'generated_at' => now(),
             'data' => $reportData,
         ];
 
-        if ($format === 'pdf') {
-            return $this->exportAsPdf($report, $fileName);
-        }
+        return $this->exportReportByFormat($report, $fileName, $format);
+    }
 
-        return $this->exportAsWord($report, $fileName);
+    /**
+     * Dispatch export by target format
+     */
+    private function exportReportByFormat($report, string $fileName, string $format)
+    {
+        return match ($format) {
+            'pdf' => $this->exportAsPdf($report, $fileName),
+            'docx' => $this->exportAsWord($report, $fileName),
+            'xlsx' => $this->exportAsExcel($report, $fileName),
+        };
     }
 
     /**
@@ -195,8 +222,11 @@ class ReportExportController extends Controller
     private function exportAsWord($report, string $fileName)
     {
         $tenant = $this->getTenant();
-        $tenantName = $tenant?->name ?? 'InventoryPro';
+        $tenantName = $tenant?->name ?? 'Catalog Plus';
 
+        $tempDir = $this->ensureTempExportDir();
+        PhpWordSettings::setOutputEscapingEnabled(true);
+        PhpWordSettings::setTempDir($tempDir);
         $phpWord = new PhpWord();
         
         // Set document properties
@@ -224,7 +254,7 @@ class ReportExportController extends Controller
         );
 
         $section->addText(
-            'Generated: ' . Carbon::parse($report->generated_at)->format('F j, Y g:i A'),
+            'Generated: ' . Carbon::parse($report->generated_at)->format('d/m/y H:i'),
             ['size' => 10, 'color' => '6B7280']
         );
 
@@ -238,16 +268,369 @@ class ReportExportController extends Controller
         // Add report content
         $this->addReportContentToWord($section, $report);
 
-        // Save to temporary file
-        $tempFile = tempnam(sys_get_temp_dir(), 'report_');
-        $tempFile .= '.docx';
-        
-        $writer = IOFactory::createWriter($phpWord, 'Word2007');
-        $writer->save($tempFile);
+        // Save to temporary file inside Laravel storage, read bytes, and clean up immediately
+        $tempFile = $this->createTempExportPath('report_docx_', 'docx');
+        try {
+            $writer = IOFactory::createWriter($phpWord, 'Word2007');
+            $writer->save($tempFile);
+            $content = file_get_contents($tempFile);
+        } finally {
+            if (is_file($tempFile)) {
+                @unlink($tempFile);
+            }
+        }
 
-        return response()->download($tempFile, $fileName, [
+        return response($content, 200, [
             'Content-Type' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        ])->deleteFileAfterSend(true);
+            'Content-Disposition' => 'attachment; filename="' . $fileName . '"',
+            'Content-Length' => strlen($content),
+        ]);
+    }
+
+    /**
+     * Export report as Excel (.xlsx) workbook
+     */
+    private function exportAsExcel($report, string $fileName)
+    {
+        $tenant = $this->getTenant();
+        $tenantName = $tenant?->name ?? 'Catalog Plus';
+        $contacts = array_filter([
+            $tenant?->phone ? "Tel: {$tenant->phone}" : null,
+            $tenant?->email ? "Email: {$tenant->email}" : null,
+            $tenant?->address ?: null,
+        ]);
+        $contactStr = implode(' | ', $contacts);
+
+        $reportType = (string) $report->report_type;
+        $data = is_array($report->data) ? $report->data : (array) $report->data;
+        $title = ucwords(str_replace('_', ' ', $reportType)) . ' Report';
+        $generatedAt = Carbon::parse($report->generated_at)->format('d/m/y H:i');
+
+        $sheetName = match (true) {
+            str_contains($reportType, 'overview') => 'Business Overview',
+            str_contains($reportType, 'sold_items') => 'Sold Items',
+            str_contains($reportType, 'sales') => 'Sales Report',
+            str_contains($reportType, 'purchase') => 'Purchases Report',
+            default => 'Report',
+        };
+
+        $xlsx = new SimpleXlsxBuilder($sheetName);
+        $xlsx->addTitleBanner($tenantName, $title, $generatedAt, $contactStr, 7);
+
+        if (str_contains($reportType, 'overview')) {
+            $totalSales = floatval($data['total_sales'] ?? 0);
+            $totalPurchases = floatval($data['total_purchases'] ?? $data['total_cost'] ?? 0);
+
+            $xlsx->addSummaryBlock('Executive Summary', [
+                ['label' => 'Total Sales Revenue (UGX)', 'value' => $totalSales, 'type' => 'currency'],
+                ['label' => 'Total Purchases / Costs (UGX)', 'value' => $totalPurchases, 'type' => 'currency'],
+                ['label' => 'Total Products', 'value' => (int) ($data['total_products'] ?? 0), 'type' => 'integer'],
+                ['label' => 'Low Stock Items', 'value' => (int) ($data['low_stock_count'] ?? 0), 'type' => 'integer'],
+                ['label' => 'Total Sales Transactions', 'value' => (int) ($data['total_transactions'] ?? 0), 'type' => 'integer'],
+            ], 3);
+
+            if (!empty($data['by_payment'])) {
+                $paymentRows = array_map(fn($row) => [
+                    'method' => ucwords(str_replace('_', ' ', (string) ($row['method'] ?? 'Unknown'))),
+                    'total' => (float) ($row['total'] ?? 0),
+                    'count' => (int) ($row['count'] ?? 0),
+                ], $this->normalizeData($data['by_payment']));
+
+                $xlsx->addTable('Sales by Payment Method', [
+                    ['key' => 'method', 'label' => 'Payment Method', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'total', 'label' => 'Total Amount (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'count', 'label' => 'Transactions', 'align' => 'right', 'format' => 'integer'],
+                ], $paymentRows);
+            }
+
+            if (!empty($data['top_products'])) {
+                $xlsx->addTable('Top Products by Revenue', [
+                    ['key' => 'rank', 'label' => '#', 'align' => 'center', 'format' => 'integer'],
+                    ['key' => 'name', 'label' => 'Product Name', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'revenue', 'label' => 'Revenue (UGX)', 'align' => 'right', 'format' => 'currency'],
+                ], $this->normalizeData($data['top_products']));
+            }
+
+            if (!empty($data['top_suppliers'])) {
+                $xlsx->addTable('Top Suppliers by Spend', [
+                    ['key' => 'rank', 'label' => '#', 'align' => 'center', 'format' => 'integer'],
+                    ['key' => 'name', 'label' => 'Supplier Name', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'spend', 'label' => 'Spend (UGX)', 'align' => 'right', 'format' => 'currency'],
+                ], $this->normalizeData($data['top_suppliers']));
+            }
+        } elseif (str_contains($reportType, 'sold_items')) {
+            $summaryItems = [
+                ['label' => 'Products Sold', 'value' => (int) ($data['total_products_sold'] ?? 0), 'type' => 'integer'],
+                ['label' => 'Total Units Sold', 'value' => (int) ($data['total_units_sold'] ?? 0), 'type' => 'integer'],
+                ['label' => 'Total Revenue (UGX)', 'value' => (float) ($data['total_revenue'] ?? 0), 'type' => 'currency'],
+                [
+                    'label' => 'Total Cost (UGX)',
+                    'value' => ($data['total_cost'] ?? null) !== null ? (float) $data['total_cost'] : 'Unavailable',
+                    'type' => ($data['total_cost'] ?? null) !== null ? 'currency' : 'text',
+                ],
+                [
+                    'label' => 'Gross Profit (UGX)',
+                    'value' => ($data['total_profit'] ?? null) !== null ? (float) $data['total_profit'] : 'Unavailable',
+                    'type' => ($data['total_profit'] ?? null) !== null ? 'currency' : 'text',
+                ],
+                ['label' => 'Total Sales Transactions', 'value' => (int) ($data['total_transactions'] ?? 0), 'type' => 'integer'],
+            ];
+            $xlsx->addSummaryBlock('Executive Summary', $summaryItems, 8);
+
+            if (!empty($data['items'])) {
+                $itemRows = array_map(function ($row) {
+                    $margin = $row['profit_margin'] ?? null;
+                    return [
+                        'name' => $row['name'] ?? '-',
+                        'sku' => $row['sku'] ?? '-',
+                        'category' => $row['category'] ?? 'Uncategorized',
+                        'quantity_sold' => (int) ($row['quantity_sold'] ?? 0),
+                        'avg_selling_price' => (float) ($row['avg_selling_price'] ?? 0),
+                        'total_revenue' => (float) ($row['total_revenue'] ?? 0),
+                        'total_cost' => array_key_exists('total_cost', $row) && $row['total_cost'] !== null ? (float) $row['total_cost'] : 'Unavailable',
+                        'total_profit' => array_key_exists('total_profit', $row) && $row['total_profit'] !== null ? (float) $row['total_profit'] : 'Unavailable',
+                        'profit_margin' => $margin !== null ? number_format((float) $margin, 1) . '%' : 'Unavailable',
+                        'orders_count' => (int) ($row['orders_count'] ?? 0),
+                    ];
+                }, $this->normalizeData($data['items']));
+
+                $xlsx->addTable('Sold Items Breakdown', [
+                    ['key' => 'name', 'label' => 'Product Name', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'sku', 'label' => 'SKU', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'category', 'label' => 'Category', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'quantity_sold', 'label' => 'Qty Sold', 'align' => 'right', 'format' => 'integer'],
+                    ['key' => 'avg_selling_price', 'label' => 'Avg Price (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'total_revenue', 'label' => 'Revenue (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'total_cost', 'label' => 'Cost (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'total_profit', 'label' => 'Profit (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'profit_margin', 'label' => 'Margin', 'align' => 'right', 'format' => 'text'],
+                    ['key' => 'orders_count', 'label' => 'Orders', 'align' => 'right', 'format' => 'integer'],
+                ], $itemRows);
+            }
+        } elseif (str_contains($reportType, 'sales')) {
+            $summaryItems = [];
+            if (isset($data['total_sales'])) {
+                $summaryItems[] = ['label' => 'Total Sales (UGX)', 'value' => (float) $data['total_sales'], 'type' => 'currency'];
+            }
+            if (array_key_exists('total_cost', $data)) {
+                $summaryItems[] = [
+                    'label' => 'Total Cost (UGX)',
+                    'value' => $data['total_cost'] !== null ? (float) $data['total_cost'] : 'Unavailable',
+                    'type' => $data['total_cost'] !== null ? 'currency' : 'text',
+                ];
+            }
+            if (array_key_exists('total_profit', $data)) {
+                $summaryItems[] = [
+                    'label' => 'Total Profit (UGX)',
+                    'value' => $data['total_profit'] !== null ? (float) $data['total_profit'] : 'Unavailable',
+                    'type' => $data['total_profit'] !== null ? 'currency' : 'text',
+                ];
+            }
+            if (isset($data['total_transactions'])) {
+                $summaryItems[] = ['label' => 'Total Transactions', 'value' => (int) $data['total_transactions'], 'type' => 'integer'];
+            }
+            $xlsx->addSummaryBlock('Executive Summary', $summaryItems, 7);
+
+            if (!empty($data['by_day'])) {
+                $dayRows = array_map(fn($row) => [
+                    'date' => (isset($row['date']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $row['date']))
+                        ? Carbon::createFromFormat('Y-m-d', $row['date'])->format('d/m/y')
+                        : ($row['date'] ?? '-'),
+                    'total' => (float) ($row['total'] ?? 0),
+                    'profit' => array_key_exists('profit', $row) && $row['profit'] !== null ? (float) $row['profit'] : 'Unavailable',
+                    'transactions' => (int) ($row['transactions'] ?? 0),
+                ], $this->normalizeData($data['by_day']));
+
+                $xlsx->addTable('Daily Breakdown', [
+                    ['key' => 'date', 'label' => 'Date', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'total', 'label' => 'Sales (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'profit', 'label' => 'Profit (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'transactions', 'label' => 'Transactions', 'align' => 'right', 'format' => 'integer'],
+                ], $dayRows);
+            }
+
+            if (!empty($data['by_month'])) {
+                $monthRows = array_map(fn($row) => [
+                    'month_name' => $row['month_name'] ?? '-',
+                    'total' => (float) ($row['total'] ?? 0),
+                    'profit' => array_key_exists('profit', $row) && $row['profit'] !== null ? (float) $row['profit'] : 'Unavailable',
+                    'transactions' => (int) ($row['transactions'] ?? 0),
+                ], $this->normalizeData($data['by_month']));
+
+                $xlsx->addTable('Monthly Breakdown', [
+                    ['key' => 'month_name', 'label' => 'Month', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'total', 'label' => 'Sales (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'profit', 'label' => 'Profit (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'transactions', 'label' => 'Transactions', 'align' => 'right', 'format' => 'integer'],
+                ], $monthRows);
+            }
+
+            if (!empty($data['by_quarter'])) {
+                $quarterRows = array_map(fn($row) => [
+                    'quarter' => $row['quarter'] ?? '-',
+                    'total' => (float) ($row['total'] ?? 0),
+                    'profit' => array_key_exists('profit', $row) && $row['profit'] !== null ? (float) $row['profit'] : 'Unavailable',
+                    'transactions' => (int) ($row['transactions'] ?? 0),
+                ], $this->normalizeData($data['by_quarter']));
+
+                $xlsx->addTable('Quarterly Breakdown', [
+                    ['key' => 'quarter', 'label' => 'Quarter', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'total', 'label' => 'Sales (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'profit', 'label' => 'Profit (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'transactions', 'label' => 'Transactions', 'align' => 'right', 'format' => 'integer'],
+                ], $quarterRows);
+            }
+
+            if (!empty($data['by_payment'])) {
+                $paymentRows = array_map(fn($row) => [
+                    'method' => ucwords(str_replace('_', ' ', (string) ($row['method'] ?? 'cash'))),
+                    'total' => (float) ($row['total'] ?? 0),
+                    'count' => (int) ($row['count'] ?? 0),
+                ], $this->normalizeData($data['by_payment']));
+
+                $xlsx->addTable('Payment Methods', [
+                    ['key' => 'method', 'label' => 'Payment Method', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'total', 'label' => 'Amount (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'count', 'label' => 'Transactions', 'align' => 'right', 'format' => 'integer'],
+                ], $paymentRows);
+            }
+
+            if (!empty($data['sales'])) {
+                $salesRows = $this->buildSalesDetailRows($data['sales'], true);
+                $xlsx->addTable('Sales Transactions Detail', [
+                    ['key' => 'date', 'label' => 'Date/Time', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'customer', 'label' => 'Customer', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'cashier', 'label' => 'Cashier', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'payment', 'label' => 'Payment', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'items', 'label' => 'Items', 'align' => 'right', 'format' => 'integer'],
+                    ['key' => 'amount', 'label' => 'Total (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'profit', 'label' => 'Profit (UGX)', 'align' => 'right', 'format' => 'currency'],
+                ], $salesRows);
+            }
+        } elseif (str_contains($reportType, 'purchase')) {
+            $totalAmt = (float) ($data['total_amount'] ?? $data['total_purchases'] ?? 0);
+            $summaryItems = [
+                ['label' => 'Total Purchases (UGX)', 'value' => $totalAmt, 'type' => 'currency'],
+            ];
+            if (isset($data['total_transactions'])) {
+                $summaryItems[] = ['label' => 'Total Transactions', 'value' => (int) $data['total_transactions'], 'type' => 'integer'];
+            }
+            if (isset($data['total_items'])) {
+                $summaryItems[] = ['label' => 'Total Items', 'value' => (int) $data['total_items'], 'type' => 'integer'];
+            }
+            $xlsx->addSummaryBlock('Executive Summary', $summaryItems, 5);
+
+            if (!empty($data['by_supplier'])) {
+                $xlsx->addTable('Purchases by Supplier', [
+                    ['key' => 'supplier', 'label' => 'Supplier', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'total_amount', 'label' => 'Amount (UGX)', 'align' => 'right', 'format' => 'currency'],
+                    ['key' => 'transactions', 'label' => 'Transactions', 'align' => 'right', 'format' => 'integer'],
+                ], $this->normalizeData($data['by_supplier']));
+            }
+
+            if (!empty($data['purchases'])) {
+                $purchaseRows = $this->buildPurchasesDetailRows($data['purchases'], true);
+                $xlsx->addTable('Purchase Orders Detail', [
+                    ['key' => 'id', 'label' => 'Order #', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'date', 'label' => 'Date', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'supplier', 'label' => 'Supplier', 'align' => 'left', 'format' => 'text'],
+                    ['key' => 'items', 'label' => 'Items', 'align' => 'right', 'format' => 'integer'],
+                    ['key' => 'total', 'label' => 'Total Spent (UGX)', 'align' => 'right', 'format' => 'currency'],
+                ], $purchaseRows);
+            }
+        }
+
+        $tempFile = $this->createTempExportPath('report_xlsx_', 'xlsx');
+        try {
+            $xlsx->save($tempFile);
+            $content = file_get_contents($tempFile);
+        } finally {
+            if (is_file($tempFile)) {
+                @unlink($tempFile);
+            }
+        }
+
+        return response($content, 200, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Content-Disposition' => 'attachment; filename="' . $fileName . '"',
+            'Content-Length' => strlen($content),
+        ]);
+    }
+
+    /**
+     * Ensure a writable, app-scoped temporary export directory exists
+     */
+    private function ensureTempExportDir(): string
+    {
+        $dir = storage_path('app/private/report-exports');
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+        return $dir;
+    }
+
+    /**
+     * Build a unique temporary file path for generated exports
+     */
+    private function createTempExportPath(string $prefix, string $extension): string
+    {
+        $dir = $this->ensureTempExportDir();
+        return $dir . DIRECTORY_SEPARATOR . $prefix . bin2hex(random_bytes(8)) . '.' . $extension;
+    }
+
+    /**
+     * Normalize sales models/arrays into transaction rows for PDF, Word, and Excel
+     */
+    private function buildSalesDetailRows($sales, bool $rawNumeric = false): array
+    {
+        $salesRows = [];
+        foreach ($sales as $sale) {
+            $saleArr = is_array($sale) ? $sale : (method_exists($sale, 'toArray') ? $sale->toArray() : (array) $sale);
+            $customer = $saleArr['customer']['name'] ?? 'Walk-in';
+            $cashier = $saleArr['user']['name'] ?? 'Staff';
+            $itemsCount = count($saleArr['sale_items'] ?? $saleArr['saleItems'] ?? []);
+            $saleDate = Carbon::parse($saleArr['sale_date'] ?? $saleArr['created_at'] ?? now())->format('d/m/y H:i');
+            $amountVal = (float) ($saleArr['total_amount'] ?? 0);
+            $hasProfit = array_key_exists('profit', $saleArr) && $saleArr['profit'] !== null;
+            $profitVal = $hasProfit ? (float) $saleArr['profit'] : null;
+
+            $salesRows[] = [
+                'date' => $saleDate,
+                'customer' => $customer,
+                'cashier' => $cashier,
+                'payment' => ucwords(str_replace('_', ' ', (string) ($saleArr['payment_method'] ?? 'cash'))),
+                'items' => $itemsCount,
+                'amount' => $rawNumeric ? $amountVal : number_format($amountVal, 2),
+                'profit' => $profitVal === null
+                    ? 'Unavailable'
+                    : ($rawNumeric ? $profitVal : number_format($profitVal, 2)),
+            ];
+        }
+        return $salesRows;
+    }
+
+    /**
+     * Normalize purchase models/arrays into order detail rows for PDF, Word, and Excel
+     */
+    private function buildPurchasesDetailRows($purchases, bool $rawNumeric = false): array
+    {
+        $purchaseRows = [];
+        foreach ($purchases as $p) {
+            $pArr = is_array($p) ? $p : (method_exists($p, 'toArray') ? $p->toArray() : (array) $p);
+            $supplier = $pArr['supplier']['name'] ?? 'Unknown';
+            $pDate = Carbon::parse($pArr['purchase_date'] ?? $pArr['created_at'] ?? now())->format('d/m/y');
+            $itemsCount = count($pArr['purchase_items'] ?? $pArr['purchaseItems'] ?? []);
+            $totalVal = (float) ($pArr['total_amount'] ?? 0);
+
+            $purchaseRows[] = [
+                'id' => '#' . ($pArr['id'] ?? '-'),
+                'date' => $pDate,
+                'supplier' => $supplier,
+                'items' => $itemsCount,
+                'total' => $rawNumeric ? $totalVal : number_format($totalVal, 2),
+            ];
+        }
+        return $purchaseRows;
     }
 
     private function getTenant()
@@ -262,10 +645,10 @@ class ReportExportController extends Controller
     {
         $reportType = $report->report_type;
         $data = is_array($report->data) ? $report->data : (array) $report->data;
-        $generatedAt = Carbon::parse($report->generated_at)->format('F j, Y g:i A');
+        $generatedAt = Carbon::parse($report->generated_at)->format('d/m/y H:i');
 
         $tenant = $this->getTenant();
-        $tenantName = $tenant?->name ?? 'InventoryPro';
+        $tenantName = $tenant?->name ?? 'Catalog Plus';
         $tenantContacts = [];
         if ($tenant?->phone) $tenantContacts[] = "Tel: {$tenant->phone}";
         if ($tenant?->email) $tenantContacts[] = "Email: {$tenant->email}";
@@ -282,7 +665,7 @@ class ReportExportController extends Controller
             <title>{$title} - {$tenantName}</title>
             <style>
                 body {
-                    font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+                    font-family: Helvetica, Arial, sans-serif;
                     font-size: 10pt;
                     color: #1F2937;
                     margin: 20px;
@@ -318,9 +701,23 @@ class ReportExportController extends Controller
                 .summary {
                     background: #F8FAFC;
                     border: 1px solid #E2E8F0;
-                    border-radius: 8px;
-                    padding: 14px;
+                    padding: 14px 16px;
                     margin: 18px 0;
+                }
+                .summary-table {
+                    width: 100%;
+                    border-collapse: collapse;
+                    margin: 0;
+                    table-layout: fixed;
+                }
+                .summary-table td {
+                    border: none;
+                    background: transparent !important;
+                    padding: 4px 10px 4px 0;
+                    vertical-align: top;
+                }
+                .summary-table td:last-child {
+                    padding-right: 0;
                 }
                 .summary-grid {
                     width: 100%;
@@ -332,17 +729,17 @@ class ReportExportController extends Controller
                     vertical-align: top;
                 }
                 .summary-label {
-                    font-weight: 700;
+                    font-weight: bold;
                     color: #64748B;
-                    font-size: 8.5pt;
+                    font-size: 8pt;
                     text-transform: uppercase;
                     letter-spacing: 0.05em;
                 }
                 .summary-value {
-                    font-size: 13pt;
+                    font-size: 12.5pt;
                     color: #0F172A;
-                    font-weight: 800;
-                    margin-top: 3px;
+                    font-weight: bold;
+                    margin-top: 4px;
                 }
                 .summary-value.profit {
                     color: #16A34A;
@@ -350,40 +747,52 @@ class ReportExportController extends Controller
                 .summary-value.cost {
                     color: #DC2626;
                 }
-                table {
+                table.report-table {
                     width: 100%;
                     border-collapse: collapse;
-                    margin: 16px 0 24px 0;
+                    margin: 14px 0 22px 0;
+                    border: 1px solid #E2E8F0;
+                    table-layout: fixed;
                 }
-                th {
+                table.report-table th {
                     background: #2563EB;
                     color: #ffffff;
-                    padding: 8px 10px;
+                    padding: 9px 12px;
                     text-align: left;
-                    font-size: 9pt;
+                    font-size: 8.5pt;
                     font-weight: bold;
                     text-transform: uppercase;
                     letter-spacing: 0.04em;
+                    vertical-align: middle;
                 }
-                td {
+                table.report-table td {
                     border-bottom: 1px solid #E2E8F0;
-                    padding: 7px 10px;
+                    padding: 8px 12px;
                     font-size: 8.5pt;
                     color: #334155;
+                    vertical-align: middle;
+                    word-wrap: break-word;
                 }
-                tr:nth-child(even) td {
+                table.report-table tr:nth-child(even) td {
                     background: #F8FAFC;
                 }
+                table.report-table th.text-right,
+                table.report-table td.text-right,
                 .text-right {
                     text-align: right;
                 }
+                table.report-table th.text-center,
+                table.report-table td.text-center,
                 .text-center {
                     text-align: center;
+                }
+                .nowrap {
+                    white-space: nowrap;
                 }
                 .section-title {
                     color: #0F172A;
                     font-size: 12pt;
-                    font-weight: 800;
+                    font-weight: bold;
                     margin: 22px 0 8px 0;
                     border-bottom: 1.5px solid #CBD5E1;
                     padding-bottom: 4px;
@@ -410,6 +819,8 @@ class ReportExportController extends Controller
         // Add report-specific content
         if (str_contains($reportType, 'overview')) {
             $html .= $this->generateOverviewReportHtml($data);
+        } elseif (str_contains($reportType, 'sold_items')) {
+            $html .= $this->generateSoldItemsReportHtml($data);
         } elseif (str_contains($reportType, 'sales')) {
             $html .= $this->generateSalesReportHtml($data, $reportType);
         } elseif (str_contains($reportType, 'purchase')) {
@@ -418,7 +829,7 @@ class ReportExportController extends Controller
 
         $html .= "
             <div class='footer'>
-                <p>{$tenantName} &bull; Generated automatically via Inventory &amp; Sales Management System</p>
+                <p>{$tenantName}</p>
             </div>
         </body>
         </html>
@@ -434,28 +845,24 @@ class ReportExportController extends Controller
     {
         $totalSales = floatval($data['total_sales'] ?? 0);
         $totalPurchases = floatval($data['total_purchases'] ?? $data['total_cost'] ?? 0);
-        $netProfit = floatval($data['net_profit'] ?? ($totalSales - $totalPurchases));
 
         $html = "<div class='summary'>";
-        $html .= "<div class='summary-item'>
+        $html .= "<table class='summary-table'><tr>";
+        $html .= "<td style='width: 34%;'>
             <div class='summary-label'>Total Sales Revenue</div>
             <div class='summary-value'>UGX " . number_format($totalSales, 2) . "</div>
-        </div>";
+        </td>";
 
-        $html .= "<div class='summary-item'>
+        $html .= "<td style='width: 34%;'>
             <div class='summary-label'>Total Purchases / Costs</div>
             <div class='summary-value cost'>UGX " . number_format($totalPurchases, 2) . "</div>
-        </div>";
+        </td>";
 
-        $html .= "<div class='summary-item'>
-            <div class='summary-label'>Net Profit</div>
-            <div class='summary-value profit'>UGX " . number_format($netProfit, 2) . "</div>
-        </div>";
-
-        $html .= "<div class='summary-item'>
+        $html .= "<td style='width: 32%;'>
             <div class='summary-label'>Inventory Status</div>
             <div class='summary-value'>" . number_format($data['total_products'] ?? 0) . " products (" . ($data['low_stock_count'] ?? 0) . " low stock)</div>
-        </div>";
+        </td>";
+        $html .= "</tr></table>";
         $html .= "</div>";
 
         if (!empty($data['by_payment'])) {
@@ -463,6 +870,10 @@ class ReportExportController extends Controller
                 'method' => 'Payment Method',
                 'total' => 'Total Amount (UGX)',
                 'count' => 'Transactions'
+            ], [
+                'method' => '46%',
+                'total' => '34%',
+                'count' => '20%',
             ]);
         }
 
@@ -471,6 +882,10 @@ class ReportExportController extends Controller
                 'rank' => '#',
                 'name' => 'Product Name',
                 'revenue' => 'Revenue (UGX)'
+            ], [
+                'rank' => '8%',
+                'name' => '62%',
+                'revenue' => '30%',
             ]);
         }
 
@@ -479,6 +894,69 @@ class ReportExportController extends Controller
                 'rank' => '#',
                 'name' => 'Supplier Name',
                 'spend' => 'Spend (UGX)'
+            ], [
+                'rank' => '8%',
+                'name' => '62%',
+                'spend' => '30%',
+            ]);
+        }
+
+        return $html;
+    }
+
+    /**
+     * Generate HTML for Sold Items report
+     */
+    private function generateSoldItemsReportHtml(array $data): string
+    {
+        $totalProducts = (int) ($data['total_products_sold'] ?? 0);
+        $totalUnits = (int) ($data['total_units_sold'] ?? 0);
+        $totalRevenue = (float) ($data['total_revenue'] ?? 0);
+        $hasProfit = array_key_exists('total_profit', $data) && $data['total_profit'] !== null;
+        $totalProfit = $hasProfit ? (float) $data['total_profit'] : null;
+
+        $profitHtml = $totalProfit === null
+            ? "<div class='summary-value cost'>Unavailable</div>"
+            : "<div class='summary-value " . ($totalProfit >= 0 ? 'profit' : 'cost') . "'>UGX " . number_format($totalProfit, 2) . "</div>";
+
+        $html = "<div class='summary'>";
+        $html .= "<table class='summary-table'><tr>";
+        $html .= "<td style='width: 22%;'>
+            <div class='summary-label'>Products Sold</div>
+            <div class='summary-value'>" . number_format($totalProducts) . "</div>
+        </td>";
+        $html .= "<td style='width: 22%;'>
+            <div class='summary-label'>Units Sold</div>
+            <div class='summary-value'>" . number_format($totalUnits) . "</div>
+        </td>";
+        $html .= "<td style='width: 28%;'>
+            <div class='summary-label'>Total Revenue</div>
+            <div class='summary-value'>UGX " . number_format($totalRevenue, 2) . "</div>
+        </td>";
+        $html .= "<td style='width: 28%;'>
+            <div class='summary-label'>Gross Profit</div>
+            {$profitHtml}
+        </td>";
+        $html .= "</tr></table>";
+        $html .= "</div>";
+
+        if (!empty($data['items'])) {
+            $html .= $this->generateTableHtml('Sold Items Breakdown', $data['items'], [
+                'name' => 'Product',
+                'sku' => 'SKU',
+                'category' => 'Category',
+                'quantity_sold' => 'Qty Sold',
+                'avg_selling_price' => 'Avg Price',
+                'total_revenue' => 'Revenue (UGX)',
+                'total_profit' => 'Profit (UGX)',
+            ], [
+                'name' => '23%',
+                'sku' => '11%',
+                'category' => '13%',
+                'quantity_sold' => '10%',
+                'avg_selling_price' => '14%',
+                'total_revenue' => '15%',
+                'total_profit' => '14%',
             ]);
         }
 
@@ -563,24 +1041,7 @@ class ReportExportController extends Controller
 
         // Add sales transactions detail table if present
         if (!empty($data['sales'])) {
-            $salesRows = [];
-            foreach ($data['sales'] as $sale) {
-                $saleArr = is_array($sale) ? $sale : (method_exists($sale, 'toArray') ? $sale->toArray() : (array)$sale);
-                $customer = $saleArr['customer']['name'] ?? 'Walk-in';
-                $cashier = $saleArr['user']['name'] ?? 'Staff';
-                $itemsCount = count($saleArr['sale_items'] ?? $saleArr['saleItems'] ?? []);
-                $saleDate = Carbon::parse($saleArr['sale_date'] ?? $saleArr['created_at'] ?? now())->format('Y-m-d H:i');
-                
-                $salesRows[] = [
-                    'date' => $saleDate,
-                    'customer' => $customer,
-                    'cashier' => $cashier,
-                    'payment' => ucwords(str_replace('_', ' ', $saleArr['payment_method'] ?? 'cash')),
-                    'items' => $itemsCount,
-                    'amount' => number_format((float)($saleArr['total_amount'] ?? 0), 2),
-                    'profit' => number_format((float)($saleArr['profit'] ?? 0), 2),
-                ];
-            }
+            $salesRows = $this->buildSalesDetailRows($data['sales'], false);
 
             $html .= $this->generateTableHtml('Sales Transactions Detail', $salesRows, [
                 'date' => 'Date/Time',
@@ -590,6 +1051,14 @@ class ReportExportController extends Controller
                 'items' => 'Items',
                 'amount' => 'Total (UGX)',
                 'profit' => 'Profit (UGX)',
+            ], [
+                'date' => '15%',
+                'customer' => '16%',
+                'cashier' => '13%',
+                'payment' => '14%',
+                'items' => '8%',
+                'amount' => '17%',
+                'profit' => '17%',
             ]);
         }
 
@@ -643,21 +1112,7 @@ class ReportExportController extends Controller
 
         // Add purchases details table if present
         if (!empty($data['purchases'])) {
-            $purchaseRows = [];
-            foreach ($data['purchases'] as $p) {
-                $pArr = is_array($p) ? $p : (method_exists($p, 'toArray') ? $p->toArray() : (array)$p);
-                $supplier = $pArr['supplier']['name'] ?? 'Unknown';
-                $pDate = Carbon::parse($pArr['purchase_date'] ?? $pArr['created_at'] ?? now())->format('Y-m-d');
-                $itemsCount = count($pArr['purchase_items'] ?? $pArr['purchaseItems'] ?? []);
-                
-                $purchaseRows[] = [
-                    'id' => '#' . ($pArr['id'] ?? '-'),
-                    'date' => $pDate,
-                    'supplier' => $supplier,
-                    'items' => $itemsCount,
-                    'total' => number_format((float)($pArr['total_amount'] ?? 0), 2),
-                ];
-            }
+            $purchaseRows = $this->buildPurchasesDetailRows($data['purchases'], false);
 
             $html .= $this->generateTableHtml('Purchase Orders Detail', $purchaseRows, [
                 'id' => 'Order #',
@@ -665,6 +1120,12 @@ class ReportExportController extends Controller
                 'supplier' => 'Supplier',
                 'items' => 'Items',
                 'total' => 'Total Spent (UGX)',
+            ], [
+                'id' => '12%',
+                'date' => '14%',
+                'supplier' => '38%',
+                'items' => '12%',
+                'total' => '24%',
             ]);
         }
 
@@ -694,9 +1155,38 @@ class ReportExportController extends Controller
     }
 
     /**
+     * Determine horizontal alignment class for a report table column
+     */
+    private function getColumnAlignClass(string $key): string
+    {
+        if ($key === 'rank') {
+            return 'text-center';
+        }
+
+        if (
+            str_contains($key, 'total') ||
+            str_contains($key, 'profit') ||
+            str_contains($key, 'cost') ||
+            str_contains($key, 'amount') ||
+            str_contains($key, 'revenue') ||
+            str_contains($key, 'spend') ||
+            str_contains($key, 'price') ||
+            str_contains($key, 'margin') ||
+            str_contains($key, 'quantity') ||
+            str_contains($key, 'count') ||
+            str_contains($key, 'transactions') ||
+            str_contains($key, 'items')
+        ) {
+            return 'text-right';
+        }
+
+        return '';
+    }
+
+    /**
      * Generate an HTML table
      */
-    private function generateTableHtml(string $title, $data, array $columns): string
+    private function generateTableHtml(string $title, $data, array $columns, array $columnWidths = []): string
     {
         $normalizedData = $this->normalizeData($data);
 
@@ -705,18 +1195,14 @@ class ReportExportController extends Controller
         }
 
         $html = "<h2 class='section-title'>{$title}</h2>";
-        $html .= "<table>";
+        $html .= "<table class='report-table'>";
         $html .= "<thead><tr>";
 
-        $colKeys = array_keys($columns);
-        foreach ($columns as $header) {
-            $isNumeric = false;
-            foreach ($colKeys as $k) {
-                if (str_contains($k, 'total') || str_contains($k, 'profit') || str_contains($k, 'cost') || str_contains($k, 'amount') || str_contains($k, 'revenue') || str_contains($k, 'spend') || str_contains($k, 'count') || str_contains($k, 'transactions')) {
-                    $isNumeric = true;
-                }
-            }
-            $html .= "<th>{$header}</th>";
+        foreach ($columns as $key => $header) {
+            $align = $this->getColumnAlignClass($key);
+            $classAttr = $align !== '' ? " class='{$align}'" : "";
+            $widthAttr = isset($columnWidths[$key]) ? " style='width: {$columnWidths[$key]};'" : "";
+            $html .= "<th{$classAttr}{$widthAttr}>{$header}</th>";
         }
 
         $html .= "</tr></thead><tbody>";
@@ -725,19 +1211,49 @@ class ReportExportController extends Controller
             $rowArr = (array) $row;
             $html .= "<tr>";
             foreach (array_keys($columns) as $key) {
-                $value = $rowArr[$key] ?? '-';
-                
-                // Format numeric values
-                $isRight = false;
-                if (is_numeric($value) && (str_contains($key, 'total') || str_contains($key, 'profit') || str_contains($key, 'cost') || str_contains($key, 'amount') || str_contains($key, 'revenue') || str_contains($key, 'spend'))) {
-                    $value = number_format((float)$value, 2);
-                    $isRight = true;
-                } elseif (is_numeric($value) && (str_contains($key, 'count') || str_contains($key, 'transactions') || str_contains($key, 'items') || str_contains($key, 'rank'))) {
-                    $isRight = true;
+                $hasKey = array_key_exists($key, $rowArr);
+                $rawValue = $hasKey ? $rowArr[$key] : null;
+                $isCurrency = str_contains($key, 'total') || str_contains($key, 'profit') || str_contains($key, 'cost') || str_contains($key, 'amount') || str_contains($key, 'revenue') || str_contains($key, 'spend') || str_contains($key, 'price');
+                $isInteger = str_contains($key, 'count') || str_contains($key, 'transactions') || str_contains($key, 'items') || str_contains($key, 'quantity');
+                $isMargin = str_contains($key, 'margin');
+
+                if ($rawValue === null && ($isMargin || str_contains($key, 'profit') || str_contains($key, 'cost'))) {
+                    $value = 'Unavailable';
+                } else {
+                    $value = $rawValue ?? '-';
                 }
-                
-                $alignClass = $isRight ? " class='text-right'" : "";
-                $html .= "<td{$alignClass}>{$value}</td>";
+
+                // Standardize ISO date strings in date columns to DD/MM/YY
+                if ($key === 'date' && is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+                    $value = Carbon::createFromFormat('Y-m-d', $value)->format('d/m/y');
+                }
+
+                // Humanize payment method names (e.g. mobile_money -> Mobile Money)
+                if ($key === 'method' && is_string($value) && $value !== '-') {
+                    $value = ucwords(str_replace('_', ' ', $value));
+                }
+
+                // Format numeric values
+                if (is_numeric($value) && $isMargin) {
+                    $value = number_format((float)$value, 1) . '%';
+                } elseif (is_numeric($value) && $isCurrency) {
+                    $value = number_format((float)$value, 2);
+                } elseif (is_numeric($value) && $isInteger) {
+                    $value = number_format((int)$value);
+                }
+
+                $classes = [];
+                $align = $this->getColumnAlignClass($key);
+                if ($align !== '') {
+                    $classes[] = $align;
+                }
+                if ($isCurrency || $isInteger || $isMargin || $key === 'date' || $key === 'rank') {
+                    $classes[] = 'nowrap';
+                }
+
+                $classAttr = !empty($classes) ? " class='" . implode(' ', $classes) . "'" : "";
+                $escapedVal = htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+                $html .= "<td{$classAttr}>{$escapedVal}</td>";
             }
             $html .= "</tr>";
         }
@@ -763,12 +1279,26 @@ class ReportExportController extends Controller
         if (str_contains($reportType, 'overview')) {
             $totalSales = floatval($data['total_sales'] ?? 0);
             $totalPurchases = floatval($data['total_purchases'] ?? $data['total_cost'] ?? 0);
-            $netProfit = floatval($data['net_profit'] ?? ($totalSales - $totalPurchases));
 
             $section->addText('Total Sales: UGX ' . number_format($totalSales, 2), ['bold' => true, 'size' => 11]);
             $section->addText('Total Purchases / Costs: UGX ' . number_format($totalPurchases, 2), ['size' => 11]);
-            $section->addText('Net Profit: UGX ' . number_format($netProfit, 2), ['bold' => true, 'color' => ($netProfit >= 0 ? '16A34A' : 'DC2626'), 'size' => 11]);
             $section->addText('Total Products: ' . ($data['total_products'] ?? 0) . ' (' . ($data['low_stock_count'] ?? 0) . ' low stock)', ['size' => 11]);
+        } elseif (str_contains($reportType, 'sold_items')) {
+            $section->addText('Products Sold: ' . number_format((int) ($data['total_products_sold'] ?? 0)), ['bold' => true, 'size' => 11]);
+            $section->addText('Total Units Sold: ' . number_format((int) ($data['total_units_sold'] ?? 0)), ['size' => 11]);
+            $section->addText('Total Revenue: UGX ' . number_format((float) ($data['total_revenue'] ?? 0), 2), ['bold' => true, 'size' => 11]);
+            if (array_key_exists('total_cost', $data)) {
+                $costText = $data['total_cost'] !== null ? 'UGX ' . number_format((float) $data['total_cost'], 2) : 'Unavailable';
+                $section->addText('Total Cost: ' . $costText, ['size' => 11]);
+            }
+            if (array_key_exists('total_profit', $data)) {
+                $profitVal = $data['total_profit'];
+                if ($profitVal !== null) {
+                    $section->addText('Gross Profit: UGX ' . number_format((float) $profitVal, 2), ['bold' => true, 'color' => ((float) $profitVal >= 0 ? '16A34A' : 'DC2626'), 'size' => 11]);
+                } else {
+                    $section->addText('Gross Profit: Unavailable', ['bold' => true, 'color' => 'DC2626', 'size' => 11]);
+                }
+            }
         } elseif (str_contains($reportType, 'sales')) {
             if (isset($data['total_sales'])) {
                 $section->addText('Total Sales: UGX ' . number_format((float)$data['total_sales'], 2), ['bold' => true, 'size' => 11]);
@@ -783,6 +1313,9 @@ class ReportExportController extends Controller
         } elseif (str_contains($reportType, 'purchase')) {
             $totalAmt = (float)($data['total_amount'] ?? $data['total_purchases'] ?? 0);
             $section->addText('Total Purchases: UGX ' . number_format($totalAmt, 2), ['bold' => true, 'color' => 'DC2626', 'size' => 11]);
+            if (isset($data['total_items'])) {
+                $section->addText('Total Items: ' . number_format((int)$data['total_items']), ['size' => 11]);
+            }
         }
 
         if (isset($data['total_transactions'])) {
@@ -850,6 +1383,42 @@ class ReportExportController extends Controller
                 'spend' => 'Spend (UGX)'
             ]);
         }
+
+        if (!empty($data['items'])) {
+            $this->addTableToWord($section, 'Sold Items Breakdown', $data['items'], [
+                'name' => 'Product',
+                'sku' => 'SKU',
+                'category' => 'Category',
+                'quantity_sold' => 'Qty Sold',
+                'avg_selling_price' => 'Avg Price (UGX)',
+                'total_revenue' => 'Revenue (UGX)',
+                'total_profit' => 'Profit (UGX)',
+            ]);
+        }
+
+        if (!empty($data['sales'])) {
+            $salesRows = $this->buildSalesDetailRows($data['sales'], false);
+            $this->addTableToWord($section, 'Sales Transactions Detail', $salesRows, [
+                'date' => 'Date/Time',
+                'customer' => 'Customer',
+                'cashier' => 'Cashier',
+                'payment' => 'Payment',
+                'items' => 'Items',
+                'amount' => 'Total (UGX)',
+                'profit' => 'Profit (UGX)',
+            ]);
+        }
+
+        if (!empty($data['purchases'])) {
+            $purchaseRows = $this->buildPurchasesDetailRows($data['purchases'], false);
+            $this->addTableToWord($section, 'Purchase Orders Detail', $purchaseRows, [
+                'id' => 'Order #',
+                'date' => 'Date',
+                'supplier' => 'Supplier',
+                'items' => 'Items',
+                'total' => 'Total Spent (UGX)',
+            ]);
+        }
     }
 
     /**
@@ -885,13 +1454,33 @@ class ReportExportController extends Controller
             $rowArr = (array) $row;
             $table->addRow();
             foreach (array_keys($columns) as $key) {
-                $value = $rowArr[$key] ?? '-';
-                
-                // Format numeric values
-                if (is_numeric($value) && (str_contains($key, 'total') || str_contains($key, 'profit') || str_contains($key, 'cost') || str_contains($key, 'amount') || str_contains($key, 'revenue') || str_contains($key, 'spend'))) {
-                    $value = number_format((float)$value, 2);
+                $rawValue = array_key_exists($key, $rowArr) ? $rowArr[$key] : null;
+                $isCurrency = str_contains($key, 'total') || str_contains($key, 'profit') || str_contains($key, 'cost') || str_contains($key, 'amount') || str_contains($key, 'revenue') || str_contains($key, 'spend') || str_contains($key, 'price');
+                $isInteger = str_contains($key, 'count') || str_contains($key, 'transactions') || str_contains($key, 'items') || str_contains($key, 'quantity');
+
+                if ($rawValue === null && (str_contains($key, 'profit') || str_contains($key, 'cost'))) {
+                    $value = 'Unavailable';
+                } else {
+                    $value = $rawValue ?? '-';
                 }
-                
+
+                // Standardize ISO date strings in date columns to DD/MM/YY
+                if ($key === 'date' && is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $value)) {
+                    $value = Carbon::createFromFormat('Y-m-d', $value)->format('d/m/y');
+                }
+
+                // Humanize payment method names
+                if ($key === 'method' && is_string($value) && $value !== '-') {
+                    $value = ucwords(str_replace('_', ' ', $value));
+                }
+
+                // Format numeric values
+                if (is_numeric($value) && $isCurrency) {
+                    $value = number_format((float)$value, 2);
+                } elseif (is_numeric($value) && $isInteger) {
+                    $value = number_format((int)$value);
+                }
+
                 $table->addCell(2000)->addText((string)$value, ['size' => 9]);
             }
         }
@@ -926,6 +1515,7 @@ class ReportExportController extends Controller
                 'export_urls' => [
                     'pdf' => route('reports.export-generated', ['id' => $report->id, 'format' => 'pdf']),
                     'docx' => route('reports.export-generated', ['id' => $report->id, 'format' => 'docx']),
+                    'xlsx' => route('reports.export-generated', ['id' => $report->id, 'format' => 'xlsx']),
                 ]
             ]);
 

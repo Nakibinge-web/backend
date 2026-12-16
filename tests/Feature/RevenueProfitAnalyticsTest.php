@@ -162,8 +162,8 @@ class RevenueProfitAnalyticsTest extends TestCase
         // Net Revenue = 100,000 - 15,000 = 85,000
         // Total Collected = 85,000 + 18,000 = 103,000
         // COGS = 2 * 30,000 = 60,000
-        // Gross Profit = 85,000 - 60,000 = 25,000
-        // Gross Profit Margin = (25,000 / 85,000) * 100 = 29.41%
+        // Gross Profit = sum of individual item profits = (50,000 - 30,000) * 2 = 40,000
+        // Gross Profit Margin = (40,000 / 60,000) * 100 = 66.67%
         $sale = Sale::create([
             'tenant_id'       => $this->tenantA->id,
             'user_id'         => $this->ownerA->id,
@@ -203,8 +203,8 @@ class RevenueProfitAnalyticsTest extends TestCase
         $this->assertEquals(18000.00, (float) $data['tax_collected']);
         $this->assertEquals(103000.00, (float) $data['total_collected']);
         $this->assertEquals(60000.00, (float) $data['total_cogs']);
-        $this->assertEquals(25000.00, (float) $data['gross_profit']);
-        $this->assertEquals(29.41, (float) $data['gross_profit_margin']);
+        $this->assertEquals(40000.00, (float) $data['gross_profit']);
+        $this->assertEquals(66.67, (float) $data['gross_profit_margin']);
         $this->assertEquals(1, $data['transaction_count']);
     }
 
@@ -941,7 +941,7 @@ class RevenueProfitAnalyticsTest extends TestCase
         $this->assertEquals('2026-05-06', $monthlySeries[0]['start_date']);
         $this->assertEquals('2026-05-31', $monthlySeries[0]['end_date']);
         $this->assertTrue($monthlySeries[0]['is_partial']);
-        $this->assertEquals('May 06 - May 31, 2026', $monthlySeries[0]['label']);
+        $this->assertEquals('06/05/26 - 31/05/26', $monthlySeries[0]['label']);
         // Includes May 7 (100k) and May 22 (40k), excludes May 4 (50k) => 140k
         $this->assertEquals(140000.00, (float) $monthlySeries[0]['net_sales_revenue']);
 
@@ -1078,18 +1078,19 @@ class RevenueProfitAnalyticsTest extends TestCase
         $this->assertEquals('no_sales', $data['series'][0]['cost_status']);
     }
 
-    /** 20. Negative gross profit when COGS exceeds net sales revenue */
-    public function test_negative_gross_profit_when_cogs_exceeds_net_sales_revenue(): void
+    /** 20. Negative gross profit when item selling price is below item cost */
+    public function test_negative_gross_profit_when_item_selling_price_is_below_cost(): void
     {
         app()->instance('current_tenant', $this->tenantA);
 
-        // Item subtotal = 50,000, Discount = 30,000 => Net Revenue = 20,000
-        // COGS = 30,000 => Gross Profit = -10,000, Margin = (-10,000 / 20,000) * 100 = -50.0%
+        // Item selling price = 20,000, Cost = 30,000
+        // Individual item Gross Profit = 20,000 - 30,000 = -10,000
+        // Gross Profit Margin = (-10,000 / 30,000) * 100 = -33.33%
         $sale = Sale::create([
             'tenant_id'       => $this->tenantA->id,
             'user_id'         => $this->ownerA->id,
             'discount_type'   => 'fixed',
-            'discount_amount' => 30000.00,
+            'discount_amount' => 0.00,
             'tax_amount'      => 0.00,
             'total_amount'    => 20000.00,
             'payment_method'  => 'cash',
@@ -1101,9 +1102,9 @@ class RevenueProfitAnalyticsTest extends TestCase
             'sale_id'    => $sale->id,
             'product_id' => $this->productA1->id,
             'quantity'   => 1,
-            'price'      => 50000.00,
+            'price'      => 20000.00,
             'cost_price' => 30000.00,
-            'subtotal'   => 50000.00,
+            'subtotal'   => 20000.00,
         ]);
 
         app()->forgetInstance('current_tenant');
@@ -1119,7 +1120,63 @@ class RevenueProfitAnalyticsTest extends TestCase
         $this->assertEquals(20000.00, (float) $data['net_sales_revenue']);
         $this->assertEquals(30000.00, (float) $data['total_cogs']);
         $this->assertEquals(-10000.00, (float) $data['gross_profit']);
-        $this->assertEquals(-50.00, (float) $data['gross_profit_margin']);
+        $this->assertEquals(-33.33, (float) $data['gross_profit_margin']);
         $this->assertEquals(-10000.00, (float) $data['series'][0]['gross_profit']);
+    }
+
+    /** 21. Gross profit sums individual item profits and margin divides by COGS */
+    public function test_gross_profit_sums_individual_item_profits_and_margin_uses_cogs(): void
+    {
+        app()->instance('current_tenant', $this->tenantA);
+
+        // Item 1: iPhone 11 sold at 750,000 with cost 400,000 => profit 350,000
+        // Item 2: Product A2 sold at 2 * 20,000 = 40,000 with cost 2 * 12,000 = 24,000 => profit 16,000
+        // Total COGS = 424,000
+        // Total Gross Profit = 350,000 + 16,000 = 366,000 (even with a 50,000 sale discount)
+        // Gross Profit Margin = (366,000 / 424,000) * 100 = 86.32%
+        $sale = Sale::create([
+            'tenant_id'       => $this->tenantA->id,
+            'user_id'         => $this->ownerA->id,
+            'discount_type'   => 'fixed',
+            'discount_amount' => 50000.00,
+            'tax_amount'      => 0.00,
+            'total_amount'    => 740000.00,
+            'payment_method'  => 'cash',
+            'sale_date'       => '2026-10-20 11:00:00',
+        ]);
+
+        SaleItem::create([
+            'tenant_id'  => $this->tenantA->id,
+            'sale_id'    => $sale->id,
+            'product_id' => $this->productA1->id,
+            'quantity'   => 1,
+            'price'      => 750000.00,
+            'cost_price' => 400000.00,
+            'subtotal'   => 750000.00,
+        ]);
+
+        SaleItem::create([
+            'tenant_id'  => $this->tenantA->id,
+            'sale_id'    => $sale->id,
+            'product_id' => $this->productA2->id,
+            'quantity'   => 2,
+            'price'      => 20000.00,
+            'cost_price' => 12000.00,
+            'subtotal'   => 40000.00,
+        ]);
+
+        app()->forgetInstance('current_tenant');
+
+        $response = $this->getJson(
+            '/api/reports/revenue-profit?group_by=daily&start_date=2026-10-20&end_date=2026-10-20',
+            $this->tokenFor($this->ownerA)
+        );
+
+        $response->assertStatus(200);
+        $data = $response->json('data');
+
+        $this->assertEquals(424000.00, (float) $data['total_cogs']);
+        $this->assertEquals(366000.00, (float) $data['gross_profit']);
+        $this->assertEquals(86.32, (float) $data['gross_profit_margin']);
     }
 }

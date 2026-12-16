@@ -14,6 +14,39 @@ use Illuminate\Support\Facades\DB;
 
 class PurchaseController extends Controller
 {
+    /**
+     * Build the two-letter SKU prefix from the product name (matching ProductController).
+     */
+    private function skuPrefix(string $name): string
+    {
+        $clean = trim(preg_replace('/\s+/', ' ', $name));
+        if (strlen($clean) === 0) {
+            return 'XX';
+        }
+
+        $words = explode(' ', $clean);
+        if (count($words) >= 2) {
+            return substr($words[0], 0, 1) . substr($words[1], 0, 1);
+        }
+
+        return mb_substr($clean, 0, 2);
+    }
+
+    /**
+     * Find the next available sequential SKU for the given prefix and tenant.
+     */
+    private function nextSku(string $prefix, int $tenantId): string
+    {
+        for ($n = 1; $n <= 9999; $n++) {
+            $candidate = $prefix . '-' . str_pad($n, 3, '0', STR_PAD_LEFT);
+            if (!Product::where('tenant_id', $tenantId)->where('sku', $candidate)->exists()) {
+                return $candidate;
+            }
+        }
+
+        return $prefix . '-' . uniqid();
+    }
+
     public function index(): JsonResponse
     {
         $this->authorize('viewAny', Purchase::class);
@@ -44,15 +77,18 @@ class PurchaseController extends Controller
             'items.*.new_product.unit'          => 'nullable|string|max:50',
             'items.*.new_product.category_id'   => 'nullable|exists:categories,id',
             'items.*.new_product.new_category'  => 'nullable|string|max:255',
+            'items.*.new_product.supplier_id'   => 'nullable|exists:suppliers,id',
             'items.*.new_product.reorder_level' => 'nullable|numeric|min:0',
             'items.*.new_product.description'   => 'nullable|string|max:1000',
             'items.*.new_product.track_expiry'  => 'nullable|boolean',
             'items.*.new_product.manufacture_date' => 'nullable|date',
             'items.*.new_product.expiry_date'   => 'nullable|date|after_or_equal:items.*.new_product.manufacture_date',
+            'images'                            => 'nullable|array',
+            'images.*'                          => 'nullable|image|max:2048',
         ]);
 
         $items      = $request->input('items');
-        $supplierId = $request->input('supplier_id');
+        $supplierId = $request->input('supplier_id') ?: null;
         $tenantId   = auth()->user()->tenant_id;
 
         // Validate: every item must have either product_id or new_product.name
@@ -81,57 +117,62 @@ class PurchaseController extends Controller
             }
         }
 
-        return DB::transaction(function () use ($items, $supplierId, $tenantId) {
-            $newlyCreatedProducts = [];
+        return DB::transaction(function () use ($request, $items, $supplierId, $tenantId) {
+            $createdProductIds      = [];
+            $newlyCreatedCategories = [];
 
             // Resolve product IDs — create new products where needed
-            foreach ($items as &$item) {
+            foreach ($items as $index => &$item) {
                 if (empty($item['product_id']) && !empty($item['new_product'])) {
                     $np = $item['new_product'];
 
-                    // Create a new category on the fly if requested
-                    $categoryId = $np['category_id'] ?? null;
-                    if (empty($categoryId) && !empty($np['new_category'])) {
-                        $category   = Category::create(['name' => $np['new_category'], 'tenant_id' => $tenantId]);
+                    // Create or reuse a new category on the fly if requested
+                    $categoryId = !empty($np['category_id']) ? $np['category_id'] : null;
+                    $newCatName = isset($np['new_category']) ? trim((string) $np['new_category']) : '';
+                    if (empty($categoryId) && $newCatName !== '') {
+                        $category = Category::firstOrCreate(
+                            ['name' => $newCatName, 'tenant_id' => $tenantId]
+                        );
                         $categoryId = $category->id;
+                        $newlyCreatedCategories[$category->id] = $category;
                     }
+
+                    $imagePath = null;
+                    if ($request->hasFile("images.$index")) {
+                        $imagePath = $request->file("images.$index")->store('products', 'public');
+                    }
+
+                    $sku = !empty($np['sku']) && trim((string) $np['sku']) !== ''
+                        ? trim((string) $np['sku'])
+                        : $this->nextSku($this->skuPrefix((string) $np['name']), $tenantId);
+
+                    $barcode     = isset($np['barcode']) && trim((string) $np['barcode']) !== '' ? trim((string) $np['barcode']) : null;
+                    $qrCode      = isset($np['qr_code']) && trim((string) $np['qr_code']) !== '' ? trim((string) $np['qr_code']) : null;
+                    $codeType    = $np['code_type'] ?? ($qrCode && !$barcode ? 'qr_code' : 'barcode');
+                    $trackExpiry = filter_var($np['track_expiry'] ?? false, FILTER_VALIDATE_BOOLEAN);
 
                     $product = Product::create([
                         'tenant_id'        => $tenantId,
-                        'name'             => $np['name'],
-                        'sku'              => !empty($np['sku'])
-                            ? $np['sku']
-                            : (function() use ($np, $tenantId) {
-                                $prefix = mb_strlen(trim($np['name'])) >= 2
-                                    ? (strpos(trim($np['name']), ' ') !== false
-                                        ? substr(explode(' ', trim($np['name']))[0], 0, 1) . substr(explode(' ', trim($np['name']))[1], 0, 1)
-                                        : mb_substr(trim($np['name']), 0, 2))
-                                    : 'XX';
-                                for ($n = 1; $n <= 9999; $n++) {
-                                    $candidate = $prefix . '-' . str_pad($n, 3, '0', STR_PAD_LEFT);
-                                    if (!Product::where('tenant_id', $tenantId)->where('sku', $candidate)->exists()) {
-                                        return $candidate;
-                                    }
-                                }
-                                return $prefix . '-' . uniqid();
-                            })(),
-                        'barcode'          => $np['barcode']          ?? null,
-                        'qr_code'          => $np['qr_code']          ?? null,
-                        'code_type'        => $np['code_type']        ?? (!empty($np['qr_code']) && empty($np['barcode']) ? 'qr_code' : 'barcode'),
-                        'unit'             => $np['unit']             ?? null,
+                        'name'             => trim((string) $np['name']),
+                        'sku'              => $sku,
+                        'barcode'          => $codeType === 'barcode' ? $barcode : null,
+                        'qr_code'          => $codeType === 'qr_code' ? $qrCode : null,
+                        'code_type'        => $codeType,
+                        'unit'             => !empty($np['unit']) ? $np['unit'] : null,
                         'category_id'      => $categoryId,
-                        'supplier_id'      => $supplierId,
+                        'supplier_id'      => !empty($np['supplier_id']) ? $np['supplier_id'] : $supplierId,
                         'stock'            => 0, // will be incremented below
                         'cost_price'       => $item['cost_price'],
                         'price'            => $np['price'],
-                        'reorder_level'    => $np['reorder_level']    ?? 0,
-                        'description'      => $np['description']      ?? null,
-                        'track_expiry'     => $np['track_expiry']     ?? false,
-                        'manufacture_date' => $np['track_expiry'] ? ($np['manufacture_date'] ?? null) : null,
-                        'expiry_date'      => $np['track_expiry'] ? ($np['expiry_date']       ?? null) : null,
+                        'reorder_level'    => isset($np['reorder_level']) && $np['reorder_level'] !== '' ? $np['reorder_level'] : 0,
+                        'description'      => isset($np['description']) && trim((string) $np['description']) !== '' ? trim((string) $np['description']) : null,
+                        'track_expiry'     => $trackExpiry,
+                        'manufacture_date' => $trackExpiry && !empty($np['manufacture_date']) ? $np['manufacture_date'] : null,
+                        'expiry_date'      => $trackExpiry && !empty($np['expiry_date']) ? $np['expiry_date'] : null,
+                        'image_path'       => $imagePath,
                     ]);
-                    $item['product_id'] = $product->id;
-                    $newlyCreatedProducts[] = $product->load(['category', 'supplier']);
+                    $item['product_id']  = $product->id;
+                    $createdProductIds[] = $product->id;
                 }
             }
             unset($item);
@@ -167,11 +208,17 @@ class PurchaseController extends Controller
 
             $purchase->load(['supplier', 'purchaseItems.product']);
 
+            // Reload newly created products AFTER stock increment so client state receives exact stock & relations
+            $newlyCreatedProducts = !empty($createdProductIds)
+                ? Product::with(['category', 'supplier'])->whereIn('id', $createdProductIds)->get()->values()
+                : [];
+
             return response()->json([
                 'success'              => true,
                 'message'              => 'Purchase recorded successfully',
                 'data'                 => $purchase,
                 'new_products'         => $newlyCreatedProducts,
+                'new_categories'       => array_values($newlyCreatedCategories),
             ], 201);
         });
     }

@@ -74,11 +74,21 @@ class SettingsController extends Controller
             ], 404);
         }
 
+        $maxLogoBytes = 2 * 1024 * 1024; // 2MB hard limit for logo images
+        $maxSignatureBytes = 2 * 1024 * 1024; // 2MB hard limit for signature images
+
         $logoRule = 'nullable';
         if ($request->hasFile('logo')) {
-            $logoRule = 'file|mimes:jpeg,png,jpg,gif,svg,webp|max:5120';
+            $logoRule = 'file|mimes:jpeg,png,jpg,gif,svg,webp|max:2048';
         } elseif ($request->filled('logo') && is_string($request->logo)) {
             $logoRule = ['string', 'regex:/^data:image\/(jpeg|png|jpg|gif|svg\+xml|webp);base64,/i'];
+        }
+
+        $signatureRule = 'nullable';
+        if ($request->hasFile('signature')) {
+            $signatureRule = 'file|mimes:jpeg,png,jpg,gif,webp|max:2048';
+        } elseif ($request->filled('signature') && is_string($request->signature)) {
+            $signatureRule = ['string', 'regex:/^data:image\/(jpeg|png|jpg|gif|webp);base64,/i'];
         }
 
         $validator = Validator::make($request->all(), [
@@ -90,7 +100,7 @@ class SettingsController extends Controller
             'contacts.*.number' => 'required|string|max:50',
             'address' => 'nullable|string',
             'receipt_color' => 'nullable|string|max:30',
-            'logo' => 'nullable|file|mimes:jpeg,png,jpg,gif,svg,webp|max:5120',
+            'logo' => $logoRule,
             'tagline' => 'nullable|string|max:255',
             'tin' => 'nullable|string|max:100',
             'website' => 'nullable|string|max:255',
@@ -102,17 +112,18 @@ class SettingsController extends Controller
             'payment_terms' => 'nullable|string|max:255',
             'invoice_notes' => 'nullable|string',
             'enabled_modules' => 'nullable|array',
-            'receipt_color' => 'nullable|string|max:30',
-            'logo' => $logoRule,
-            'signature' => 'nullable',
+            'signature' => $signatureRule,
             'remove_logo' => 'nullable|boolean',
             'remove_signature' => 'nullable|boolean',
+        ], [
+            'logo.max' => 'Logo image must not exceed 2MB.',
+            'signature.max' => 'Signature image must not exceed 2MB.',
         ]);
 
         if ($validator->fails()) {
             return response()->json([
                 'success' => false,
-                'message' => 'Validation failed',
+                'message' => $validator->errors()->first() ?: 'Validation failed',
                 'errors' => $validator->errors()
             ], 422);
         }
@@ -137,60 +148,112 @@ class SettingsController extends Controller
             $updateData['contacts'] = is_array($contacts) ? array_values($contacts) : [];
         }
 
-        // Handle Logo Removal or Upload
+        // Handle Logo Removal or Upload (2MB max; stored both on disk and durably in DB for production resilience)
         if ($request->boolean('remove_logo') || $request->input('remove_logo') === true) {
             if ($tenant->logo_path && Storage::disk('public')->exists($tenant->logo_path)) {
                 Storage::disk('public')->delete($tenant->logo_path);
             }
             $updateData['logo_path'] = null;
+            $updateData['logo_data'] = null;
         } elseif ($request->hasFile('logo') && $request->file('logo')->isValid()) {
+            $file = $request->file('logo');
+            $rawBytes = @file_get_contents($file->getRealPath());
+            if ($rawBytes !== false && strlen($rawBytes) > $maxLogoBytes) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Logo image must not exceed 2MB.',
+                    'errors' => ['logo' => ['Logo image must not exceed 2MB.']],
+                ], 422);
+            }
             if ($tenant->logo_path && Storage::disk('public')->exists($tenant->logo_path)) {
                 Storage::disk('public')->delete($tenant->logo_path);
             }
-            $updateData['logo_path'] = $request->file('logo')->store('logos', 'public');
+            $updateData['logo_path'] = $file->store('logos', 'public');
+            if ($rawBytes !== false) {
+                $mime = $file->getMimeType() ?: 'image/png';
+                $updateData['logo_data'] = 'data:' . $mime . ';base64,' . base64_encode($rawBytes);
+            }
         } elseif ($request->filled('logo') && is_string($request->logo) && str_starts_with($request->logo, 'data:image/')) {
+            $parsed = $this->parseDataImageUri($request->logo);
+            if ($parsed === null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invalid logo image data.',
+                    'errors' => ['logo' => ['Invalid logo image data.']],
+                ], 422);
+            }
+            if (strlen($parsed['bytes']) > $maxLogoBytes) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Logo image must not exceed 2MB.',
+                    'errors' => ['logo' => ['Logo image must not exceed 2MB.']],
+                ], 422);
+            }
+            if ($tenant->logo_path && Storage::disk('public')->exists($tenant->logo_path)) {
+                Storage::disk('public')->delete($tenant->logo_path);
+            }
+            $fileName = 'logos/' . Str::random(40) . '.' . $parsed['ext'];
             try {
-                preg_match('/^data:image\/(\w+);base64,/', $request->logo, $type);
-                $image = substr($request->logo, strpos($request->logo, ',') + 1);
-                $type = strtolower($type[1] ?? 'png');
-                $decoded = base64_decode($image);
-                if ($decoded !== false) {
-                    if ($tenant->logo_path && Storage::disk('public')->exists($tenant->logo_path)) {
-                        Storage::disk('public')->delete($tenant->logo_path);
-                    }
-                    $fileName = 'logos/' . Str::random(40) . '.' . $type;
-                    Storage::disk('public')->put($fileName, $decoded);
-                    $updateData['logo_path'] = $fileName;
-                }
-            } catch (\Throwable $e) {}
+                Storage::disk('public')->put($fileName, $parsed['bytes']);
+            } catch (\Throwable $e) {
+                // Disk may be read-only on ephemeral hosts; DB blob still serves the asset cleanly
+            }
+            $updateData['logo_path'] = $fileName;
+            $updateData['logo_data'] = 'data:' . $parsed['mime'] . ';base64,' . base64_encode($parsed['bytes']);
         }
 
-        // Handle Digital Signature Removal or Upload
+        // Handle Digital Signature Removal or Upload (stored on disk and durably in DB so it always appears in production)
         if ($request->boolean('remove_signature') || $request->input('remove_signature') === true) {
             if ($tenant->signature_path && Storage::disk('public')->exists($tenant->signature_path)) {
                 Storage::disk('public')->delete($tenant->signature_path);
             }
             $updateData['signature_path'] = null;
+            $updateData['signature_data'] = null;
         } elseif ($request->hasFile('signature') && $request->file('signature')->isValid()) {
+            $file = $request->file('signature');
+            $rawBytes = @file_get_contents($file->getRealPath());
+            if ($rawBytes !== false && strlen($rawBytes) > $maxSignatureBytes) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Signature image must not exceed 2MB.',
+                    'errors' => ['signature' => ['Signature image must not exceed 2MB.']],
+                ], 422);
+            }
             if ($tenant->signature_path && Storage::disk('public')->exists($tenant->signature_path)) {
                 Storage::disk('public')->delete($tenant->signature_path);
             }
-            $updateData['signature_path'] = $request->file('signature')->store('signatures', 'public');
+            $updateData['signature_path'] = $file->store('signatures', 'public');
+            if ($rawBytes !== false) {
+                $mime = $file->getMimeType() ?: 'image/png';
+                $updateData['signature_data'] = 'data:' . $mime . ';base64,' . base64_encode($rawBytes);
+            }
         } elseif ($request->filled('signature') && is_string($request->signature) && str_starts_with($request->signature, 'data:image/')) {
+            $parsed = $this->parseDataImageUri($request->signature);
+            if ($parsed === null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Invalid signature image data.',
+                    'errors' => ['signature' => ['Invalid signature image data.']],
+                ], 422);
+            }
+            if (strlen($parsed['bytes']) > $maxSignatureBytes) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Signature image must not exceed 2MB.',
+                    'errors' => ['signature' => ['Signature image must not exceed 2MB.']],
+                ], 422);
+            }
+            if ($tenant->signature_path && Storage::disk('public')->exists($tenant->signature_path)) {
+                Storage::disk('public')->delete($tenant->signature_path);
+            }
+            $fileName = 'signatures/' . Str::random(40) . '.' . $parsed['ext'];
             try {
-                preg_match('/^data:image\/(\w+);base64,/', $request->signature, $type);
-                $image = substr($request->signature, strpos($request->signature, ',') + 1);
-                $type = strtolower($type[1] ?? 'png');
-                $decoded = base64_decode($image);
-                if ($decoded !== false) {
-                    if ($tenant->signature_path && Storage::disk('public')->exists($tenant->signature_path)) {
-                        Storage::disk('public')->delete($tenant->signature_path);
-                    }
-                    $fileName = 'signatures/' . Str::random(40) . '.' . $type;
-                    Storage::disk('public')->put($fileName, $decoded);
-                    $updateData['signature_path'] = $fileName;
-                }
-            } catch (\Throwable $e) {}
+                Storage::disk('public')->put($fileName, $parsed['bytes']);
+            } catch (\Throwable $e) {
+                // Disk may be read-only on ephemeral hosts; DB blob still serves the asset cleanly
+            }
+            $updateData['signature_path'] = $fileName;
+            $updateData['signature_data'] = 'data:' . $parsed['mime'] . ';base64,' . base64_encode($parsed['bytes']);
         }
 
         $tenant->update($updateData);
@@ -276,5 +339,106 @@ class SettingsController extends Controller
                 'enabled_modules' => $tenant->enabled_modules
             ]
         ]);
+    }
+
+    /**
+     * Serve a tenant's uploaded logo or digital signature directly via the API.
+     * Falls back to the database blob if the local disk file is missing (e.g. after a production deploy).
+     */
+    public function serveTenantMedia(Tenant $tenant, string $type)
+    {
+        if (!in_array($type, ['logo', 'signature'], true)) {
+            abort(404);
+        }
+
+        $path = $type === 'logo' ? $tenant->logo_path : $tenant->signature_path;
+        $inlineData = $type === 'logo' ? $tenant->logo_data : $tenant->signature_data;
+
+        if ($path && !filter_var($path, FILTER_VALIDATE_URL) && Storage::disk('public')->exists($path)) {
+            $bytes = Storage::disk('public')->get($path);
+            $mime = $this->guessMimeFromPath($path);
+            return response($bytes, 200, [
+                'Content-Type' => $mime,
+                'Cache-Control' => 'public, max-age=86400',
+            ]);
+        }
+
+        if ($inlineData && str_starts_with($inlineData, 'data:image/')) {
+            $parsed = $this->parseDataImageUri($inlineData);
+            if ($parsed !== null) {
+                if ($path && !filter_var($path, FILTER_VALIDATE_URL)) {
+                    try {
+                        Storage::disk('public')->put($path, $parsed['bytes']);
+                    } catch (\Throwable $e) {
+                        // Ignore read-only filesystem errors
+                    }
+                }
+
+                return response($parsed['bytes'], 200, [
+                    'Content-Type' => $parsed['mime'],
+                    'Cache-Control' => 'public, max-age=86400',
+                ]);
+            }
+        }
+
+        abort(404);
+    }
+
+    /**
+     * Serve legacy public logo/signature files without relying on a public/storage symlink.
+     */
+    public function servePublicMedia(string $path)
+    {
+        $clean = ltrim($path, '/');
+        if (str_contains($clean, '..') || !preg_match('/^(logos|signatures)\/[A-Za-z0-9._-]+$/', $clean)) {
+            abort(404);
+        }
+
+        if (!Storage::disk('public')->exists($clean)) {
+            abort(404);
+        }
+
+        return response(Storage::disk('public')->get($clean), 200, [
+            'Content-Type' => $this->guessMimeFromPath($clean),
+            'Cache-Control' => 'public, max-age=86400',
+        ]);
+    }
+
+    private function parseDataImageUri(string $dataUri): ?array
+    {
+        if (!preg_match('/^data:(image\/(jpeg|jpg|png|gif|webp|svg\+xml));base64,(.+)$/is', trim($dataUri), $matches)) {
+            return null;
+        }
+
+        $mime = strtolower($matches[1]);
+        $subtype = strtolower($matches[2]);
+        $payload = preg_replace('/\s+/', '', $matches[3]);
+        $bytes = base64_decode($payload, true);
+        if ($bytes === false || $bytes === '') {
+            return null;
+        }
+
+        $ext = match ($subtype) {
+            'jpeg', 'jpg' => 'jpg',
+            'svg+xml' => 'svg',
+            default => $subtype,
+        };
+
+        return [
+            'mime' => $mime === 'image/jpg' ? 'image/jpeg' : $mime,
+            'ext' => $ext,
+            'bytes' => $bytes,
+        ];
+    }
+
+    private function guessMimeFromPath(string $path): string
+    {
+        return match (strtolower(pathinfo($path, PATHINFO_EXTENSION))) {
+            'jpg', 'jpeg' => 'image/jpeg',
+            'webp' => 'image/webp',
+            'gif' => 'image/gif',
+            'svg' => 'image/svg+xml',
+            default => 'image/png',
+        };
     }
 }

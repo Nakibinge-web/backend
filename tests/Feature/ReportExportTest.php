@@ -189,6 +189,40 @@ class ReportExportTest extends TestCase
         $this->assertEquals('application/pdf', $response->headers->get('content-type'));
     }
 
+    public function test_overview_pdf_html_omits_net_profit_aligns_columns_and_uses_business_name_only_footer()
+    {
+        $controller = app(\App\Http\Controllers\ReportExportController::class);
+        $method = new \ReflectionMethod($controller, 'generateReportHtml');
+        $method->setAccessible(true);
+
+        $report = (object) [
+            'report_type' => 'business_overview',
+            'generated_at' => now(),
+            'data' => [
+                'total_sales' => 69950700,
+                'total_purchases' => 50900000,
+                'net_profit' => 19050700,
+                'total_products' => 5,
+                'low_stock_count' => 0,
+                'by_payment' => [
+                    ['method' => 'mobile_money', 'total' => 27250700, 'count' => 6],
+                ],
+                'top_products' => [
+                    ['rank' => 1, 'name' => 'Iphone 15 pro', 'revenue' => 34500000],
+                ],
+            ],
+        ];
+
+        $html = $method->invoke($controller, $report);
+
+        $this->assertStringNotContainsString('Net Profit', $html);
+        $this->assertStringNotContainsString('Generated automatically via Inventory', $html);
+        $this->assertStringContainsString("<div class='footer'>\n                <p>Test Business</p>", $html);
+        $this->assertStringContainsString("<th class='text-right' style='width: 34%;'>Total Amount (UGX)</th>", $html);
+        $this->assertStringContainsString("<th class='text-center' style='width: 8%;'>#</th>", $html);
+        $this->assertStringContainsString('Mobile Money', $html);
+    }
+
     public function test_can_export_overview_report_on_demand_as_docx()
     {
         \Laravel\Sanctum\Sanctum::actingAs($this->user);
@@ -200,6 +234,63 @@ class ReportExportTest extends TestCase
         $this->assertEquals(
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             $response->headers->get('content-type')
+        );
+    }
+
+    public function test_can_export_overview_report_on_demand_as_xlsx()
+    {
+        \Laravel\Sanctum\Sanctum::actingAs($this->user);
+        $response = $this->postJson('/api/reports/overview/export', [
+            'format' => 'xlsx',
+        ]);
+
+        $response->assertStatus(200);
+        $this->assertEquals(
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            $response->headers->get('content-type')
+        );
+    }
+
+    public function test_can_export_sold_items_report_in_pdf_docx_and_xlsx()
+    {
+        \Laravel\Sanctum\Sanctum::actingAs($this->user);
+
+        foreach ([
+            'pdf' => 'application/pdf',
+            'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        ] as $format => $contentType) {
+            $response = $this->postJson('/api/reports/sold-items/export', [
+                'format' => $format,
+            ]);
+
+            $response->assertStatus(200);
+            $this->assertEquals($contentType, $response->headers->get('content-type'));
+        }
+    }
+
+    public function test_can_export_all_sales_and_all_purchases_reports_in_xlsx()
+    {
+        \Laravel\Sanctum\Sanctum::actingAs($this->user);
+
+        $salesResponse = $this->postJson('/api/reports/sales/export', [
+            'report_type' => 'all',
+            'format' => 'xlsx',
+        ]);
+        $salesResponse->assertStatus(200);
+        $this->assertEquals(
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            $salesResponse->headers->get('content-type')
+        );
+
+        $purchasesResponse = $this->postJson('/api/reports/purchases/export', [
+            'report_type' => 'all',
+            'format' => 'xlsx',
+        ]);
+        $purchasesResponse->assertStatus(200);
+        $this->assertEquals(
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            $purchasesResponse->headers->get('content-type')
         );
     }
 

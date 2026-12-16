@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\NexumPayTransaction;
 use App\Models\Tenant;
+use App\Services\AuditLogService;
 use App\Services\NexumPayService;
 use Exception;
 use Illuminate\Bus\Queueable;
@@ -48,7 +49,7 @@ class ProcessNexumPayPaymentJob implements ShouldQueue
         $this->msisdn         = (string) ($payload['msisdn'] ?? '');
         $this->network        = (string) ($payload['network'] ?? 'MTN');
         $this->amountUgx      = (float) ($payload['amount'] ?? 0);
-        $this->narration      = (string) ($payload['narration'] ?? 'StockPro Subscription');
+        $this->narration      = (string) ($payload['narration'] ?? 'Catalog Plus Subscription');
         $this->planId         = (string) ($payload['plan_id'] ?? 'starter');
         $this->planName       = (string) ($payload['plan_name'] ?? 'Starter Plan');
         $this->billingCycle   = (string) ($payload['billing_cycle'] ?? 'monthly');
@@ -142,6 +143,30 @@ class ProcessNexumPayPaymentJob implements ShouldQueue
                 'status'         => 'FAILED',
                 'failure_reason' => $e->getMessage(),
             ]);
+
+            try {
+                AuditLogService::log(
+                    'payment.failed',
+                    "Failed NexumPay payment initiation of UGX " . number_format($this->amountUgx) . " for {$this->planName} by {$this->customerName}",
+                    [
+                        'actor_id'    => $this->userId,
+                        'tenant_id'   => $this->tenantId,
+                        'target_type' => NexumPayTransaction::class,
+                        'target_id'   => $transaction?->id,
+                        'properties'  => [
+                            'gateway'        => 'nexumpay',
+                            'reference_id'   => $this->referenceId,
+                            'client_ref'     => $this->clientRef,
+                            'customer_name'  => $this->customerName,
+                            'customer_email' => $this->customerEmail,
+                            'phone'          => $this->localPhone,
+                            'plan_id'        => $this->planId,
+                            'amount'         => $this->amountUgx,
+                            'failure_reason' => $e->getMessage(),
+                        ],
+                    ]
+                );
+            } catch (Exception $ignore) {}
         }
     }
 
@@ -187,8 +212,11 @@ class ProcessNexumPayPaymentJob implements ShouldQueue
             if ($shouldActivate) {
                 $this->activateTenantSubscription($transaction);
             }
-        } elseif (in_array($rawStatus, ['FAILED', 'FAIL', 'REJECTED', 'CANCELLED'], true)) {
-            $reason = $payload['message'] ?? $details['message'] ?? 'Payment failed on Mobile Money network.';
+        } elseif (in_array($rawStatus, ['FAILED', 'FAIL', 'REJECTED', 'CANCELLED', 'CANCELED', 'TIMEOUT'], true)) {
+            $rawReason = trim((string) ($details['reason'] ?? $payload['message'] ?? $details['message'] ?? 'Payment failed on Mobile Money network.'));
+            $reason = preg_match('/try again later/i', $rawReason)
+                ? $rawReason
+                : rtrim($rawReason, '. ') . '. Please try again later.';
             if ($transaction) {
                 $transaction->update([
                     'status'          => 'FAILED',
@@ -200,6 +228,30 @@ class ProcessNexumPayPaymentJob implements ShouldQueue
                 'status'         => 'FAILED',
                 'failure_reason' => $reason,
             ]);
+
+            try {
+                AuditLogService::log(
+                    'payment.failed',
+                    "Failed NexumPay webhook payment of UGX " . number_format($this->amountUgx) . " for {$this->planName} by {$this->customerName}",
+                    [
+                        'actor_id'    => $this->userId,
+                        'tenant_id'   => $this->tenantId,
+                        'target_type' => NexumPayTransaction::class,
+                        'target_id'   => $transaction?->id,
+                        'properties'  => [
+                            'gateway'        => 'nexumpay',
+                            'reference_id'   => $this->referenceId,
+                            'client_ref'     => $this->clientRef,
+                            'customer_name'  => $this->customerName,
+                            'customer_email' => $this->customerEmail,
+                            'phone'          => $this->localPhone,
+                            'plan_id'        => $this->planId,
+                            'amount'         => $this->amountUgx,
+                            'failure_reason' => $reason,
+                        ],
+                    ]
+                );
+            } catch (Exception $ignore) {}
         }
     }
 

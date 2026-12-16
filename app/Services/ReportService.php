@@ -395,6 +395,226 @@ class ReportService
         ];
     }
 
+    public function getAllSalesReport(): array
+    {
+        $sales = Sale::with(['user', 'customer', 'saleItems.product.category'])
+            ->orderBy('sale_date', 'desc')
+            ->get();
+
+        [
+            'total_cost'   => $totalCost,
+            'known_cost'   => $knownCost,
+            'total_profit' => $totalProfit,
+            'cost_status'  => $costStatus,
+            'sales'        => $sales,
+        ] = $this->calcProfitForSales($sales);
+
+        $byPayment = $sales->groupBy('payment_method')->map(function ($g) {
+            $gSummary = $this->summarizeSubsetSales($g);
+            return [
+                'method'      => $g->first()->payment_method ?? 'cash',
+                'total'       => $g->sum('total_amount'),
+                'cost'        => $gSummary['cost'],
+                'known_cost'  => $gSummary['known_cost'],
+                'profit'      => $gSummary['profit'],
+                'cost_status' => $gSummary['cost_status'],
+                'count'       => $g->count(),
+            ];
+        })->values()->all();
+
+        return [
+            'period'             => 'All Time',
+            'total_sales'        => $sales->sum('total_amount'),
+            'total_cost'         => $totalCost,
+            'known_cost'         => $knownCost,
+            'total_profit'       => $totalProfit,
+            'cost_status'        => $costStatus,
+            'total_transactions' => $sales->count(),
+            'by_payment'         => $byPayment,
+            'sales'              => $sales,
+        ];
+    }
+
+    public function getAllPurchasesReport(): array
+    {
+        $purchases = Purchase::with(['supplier', 'purchaseItems.product'])
+            ->orderBy('purchase_date', 'desc')
+            ->get();
+
+        $bySupplier = $purchases->groupBy(fn($p) => $p->supplier?->name ?? 'Unknown')
+            ->map(fn($group, $name) => [
+                'supplier'     => $name,
+                'transactions' => $group->count(),
+                'total_amount' => $group->sum('total_amount'),
+            ])
+            ->sortByDesc('total_amount')
+            ->values()
+            ->all();
+
+        return [
+            'period'             => 'All Time',
+            'total_amount'       => $purchases->sum('total_amount'),
+            'total_transactions' => $purchases->count(),
+            'total_items'        => $purchases->sum(fn($p) => $p->purchaseItems->count()),
+            'by_supplier'        => $bySupplier,
+            'purchases'          => $purchases,
+        ];
+    }
+
+    public function getSoldItemsReport(): array
+    {
+        $sales = Sale::with(['saleItems.product.category'])
+            ->orderBy('sale_date', 'desc')
+            ->get();
+
+        $grouped = [];
+
+        foreach ($sales as $sale) {
+            foreach ($sale->saleItems as $item) {
+                $product = $item->product;
+                $prodKey = $item->product_id
+                    ? 'p_' . $item->product_id
+                    : 'custom_' . $item->id;
+
+                $name = $product?->name ?? ($item->product_id ? "Product #{$item->product_id}" : "Item #{$item->id}");
+                $sku = $product?->sku ?: '-';
+                $category = $product?->category?->name ?? 'Uncategorized';
+                $unit = $product?->unit ?: 'pcs';
+
+                $qty = (int) $item->quantity;
+                $unitPrice = (float) ($item->price ?? 0);
+                $subtotal = (float) ($item->subtotal ?? ($qty * $unitPrice));
+
+                $itemCostStatus = 'unavailable';
+                $unitCost = null;
+                if ($item->cost_price !== null) {
+                    $itemCostStatus = 'recorded';
+                    $unitCost = (float) $item->cost_price;
+                } elseif ($product !== null && $product->cost_price !== null) {
+                    $itemCostStatus = 'estimated';
+                    $unitCost = (float) $product->cost_price;
+                }
+
+                if (!isset($grouped[$prodKey])) {
+                    $grouped[$prodKey] = [
+                        'name'              => $name,
+                        'sku'               => $sku,
+                        'category'          => $category,
+                        'unit'              => $unit,
+                        'quantity_sold'     => 0,
+                        'total_revenue'     => 0.0,
+                        'known_cost'        => 0.0,
+                        'recorded_count'    => 0,
+                        'estimated_count'   => 0,
+                        'unavailable_count' => 0,
+                        'orders_count'      => 0,
+                    ];
+                }
+
+                $grouped[$prodKey]['quantity_sold'] += $qty;
+                $grouped[$prodKey]['total_revenue'] += $subtotal;
+                $grouped[$prodKey]['orders_count'] += 1;
+
+                if ($unitCost !== null) {
+                    $grouped[$prodKey]['known_cost'] += $qty * $unitCost;
+                }
+
+                if ($itemCostStatus === 'unavailable') {
+                    $grouped[$prodKey]['unavailable_count'] += 1;
+                } elseif ($itemCostStatus === 'estimated') {
+                    $grouped[$prodKey]['estimated_count'] += 1;
+                } else {
+                    $grouped[$prodKey]['recorded_count'] += 1;
+                }
+            }
+        }
+
+        $items = [];
+        $totalUnits = 0;
+        $totalRevenue = 0.0;
+        $totalKnownCost = 0.0;
+        $hasUnavailable = false;
+        $hasEstimated = false;
+
+        foreach ($grouped as $entry) {
+            $qty = $entry['quantity_sold'];
+            $rev = round($entry['total_revenue'], 2);
+            $knownCost = round($entry['known_cost'], 2);
+            $avgPrice = $qty > 0 ? round($rev / $qty, 2) : 0.0;
+
+            if ($entry['unavailable_count'] > 0) {
+                $status = 'unavailable';
+                $cost = null;
+                $profit = null;
+                $margin = null;
+                $hasUnavailable = true;
+            } elseif ($entry['estimated_count'] > 0) {
+                $status = 'estimated';
+                $cost = $knownCost;
+                $profit = round($rev - $knownCost, 2);
+                $margin = $rev > 0 ? round(($profit / $rev) * 100, 1) : 0.0;
+                $hasEstimated = true;
+            } else {
+                $status = 'recorded';
+                $cost = $knownCost;
+                $profit = round($rev - $knownCost, 2);
+                $margin = $rev > 0 ? round(($profit / $rev) * 100, 1) : 0.0;
+            }
+
+            $totalUnits += $qty;
+            $totalRevenue += $rev;
+            $totalKnownCost += $knownCost;
+
+            $items[] = [
+                'name'              => $entry['name'],
+                'sku'               => $entry['sku'],
+                'category'          => $entry['category'],
+                'unit'              => $entry['unit'],
+                'quantity_sold'     => $qty,
+                'avg_selling_price' => $avgPrice,
+                'total_revenue'     => $rev,
+                'total_cost'        => $cost,
+                'total_profit'      => $profit,
+                'profit_margin'     => $margin,
+                'cost_status'       => $status,
+                'orders_count'      => $entry['orders_count'],
+            ];
+        }
+
+        usort($items, fn($a, $b) => $b['total_revenue'] <=> $a['total_revenue']);
+
+        if (empty($items)) {
+            $overallStatus = 'no_sales';
+            $overallCost = 0.0;
+            $overallProfit = 0.0;
+        } elseif ($hasUnavailable) {
+            $overallStatus = 'unavailable';
+            $overallCost = null;
+            $overallProfit = null;
+        } elseif ($hasEstimated) {
+            $overallStatus = 'estimated';
+            $overallCost = round($totalKnownCost, 2);
+            $overallProfit = round($totalRevenue - $totalKnownCost, 2);
+        } else {
+            $overallStatus = 'recorded';
+            $overallCost = round($totalKnownCost, 2);
+            $overallProfit = round($totalRevenue - $totalKnownCost, 2);
+        }
+
+        return [
+            'period'              => 'All Time',
+            'total_products_sold' => count($items),
+            'total_units_sold'    => $totalUnits,
+            'total_revenue'       => round($totalRevenue, 2),
+            'total_cost'          => $overallCost,
+            'known_cost'          => round($totalKnownCost, 2),
+            'total_profit'        => $overallProfit,
+            'cost_status'         => $overallStatus,
+            'total_transactions'  => $sales->count(),
+            'items'               => $items,
+        ];
+    }
+
     public function getOverviewReport(): array
     {
         $sales = Sale::with(['saleItems.product', 'customer'])->get();
@@ -489,8 +709,9 @@ class ReportService
      * - Net Sales Revenue = Gross Item Sales - Effective Discounts = SUM(MAX(0, sale_gross_items - sale_discount_amount))
      * - Tax Collected = SUM(sales.tax_amount) (excluded from revenue, shown separately)
      * - Total Collected = SUM(MAX(0, sale_gross_items - sale_discount_amount + sale_tax_amount)) (reconciles with sales.total_amount)
-     * - Gross Profit = Net Sales Revenue - COGS (only when all item costs are available)
-     * - Gross Profit Margin = (Gross Profit / Net Sales Revenue) * 100 (when Net Sales Revenue > 0)
+     * - COGS = SUM(sale_items.quantity * unit_cost)
+     * - Gross Profit = SUM(sale_items.subtotal - sale_items.quantity * unit_cost) (sum of individual item gross profits; only when all item costs are available)
+     * - Gross Profit Margin = (Gross Profit / COGS) * 100 (when COGS > 0)
      */
     public function getRevenueProfitAnalytics(array $params = []): array
     {
@@ -557,8 +778,8 @@ class ReportService
                 $key = $cursor->toDateString();
                 $buckets[$key] = $this->createEmptyAnalyticsBucket(
                     bucketKey: $key,
-                    label: $cursor->format('M d, Y'),
-                    shortLabel: $cursor->format('M d'),
+                    label: $cursor->format('d/m/y'),
+                    shortLabel: $cursor->format('d/m/y'),
                     startDate: $key,
                     endDate: $key,
                     extra: [
@@ -580,11 +801,11 @@ class ReportService
                 $key       = $calStart->toDateString();
 
                 $label = $effStart->isSameDay($effEnd)
-                    ? $effStart->format('M d, Y')
-                    : ($effStart->format('M d') . ' - ' . $effEnd->format('M d, Y'));
+                    ? $effStart->format('d/m/y')
+                    : ($effStart->format('d/m/y') . ' - ' . $effEnd->format('d/m/y'));
                 $shortLabel = $effStart->isSameDay($effEnd)
-                    ? $effStart->format('M d')
-                    : ($effStart->format('M d') . '-' . $effEnd->format('M d'));
+                    ? $effStart->format('d/m/y')
+                    : ($effStart->format('d/m/y') . ' - ' . $effEnd->format('d/m/y'));
 
                 $buckets[$key] = $this->createEmptyAnalyticsBucket(
                     bucketKey: $key,
@@ -616,11 +837,11 @@ class ReportService
 
                 if ($isPartial) {
                     $label = $effStart->isSameDay($effEnd)
-                        ? $effStart->format('M d, Y')
-                        : ($effStart->format('M d') . ' - ' . $effEnd->format('M d, Y'));
+                        ? $effStart->format('d/m/y')
+                        : ($effStart->format('d/m/y') . ' - ' . $effEnd->format('d/m/y'));
                     $shortLabel = $effStart->isSameDay($effEnd)
-                        ? $effStart->format('M d')
-                        : ($effStart->format('M d') . '-' . $effEnd->format('d'));
+                        ? $effStart->format('d/m/y')
+                        : ($effStart->format('d/m/y') . ' - ' . $effEnd->format('d/m/y'));
                 } else {
                     $label      = $calStart->format('M Y');
                     $shortLabel = $calStart->format('M');
@@ -667,6 +888,7 @@ class ReportService
         $totalKnownCogs        = 0.0;
         $totalRecordedCogs     = 0.0;
         $totalEstimatedCogs    = 0.0;
+        $totalItemGrossProfit  = 0.0;
         $totalTransactions     = 0;
         $totalItemsCount       = 0;
         $totalRecordedItems    = 0;
@@ -690,14 +912,15 @@ class ReportService
                 $bucketKey = $saleDate->format('Y-m');
             }
 
-            $saleGrossItems = 0.0;
-            $saleKnownCogs  = 0.0;
-            $saleRecCogs    = 0.0;
-            $saleEstCogs    = 0.0;
-            $saleRecItems   = 0;
-            $saleEstItems   = 0;
-            $saleUnavItems  = 0;
-            $saleItemCount  = 0;
+            $saleGrossItems      = 0.0;
+            $saleKnownCogs       = 0.0;
+            $saleRecCogs         = 0.0;
+            $saleEstCogs         = 0.0;
+            $saleItemGrossProfit = 0.0;
+            $saleRecItems        = 0;
+            $saleEstItems        = 0;
+            $saleUnavItems       = 0;
+            $saleItemCount       = 0;
 
             foreach ($sale->saleItems as $item) {
                 if ($tenantId !== null && $item->tenant_id !== null && (int) $item->tenant_id !== (int) $tenantId) {
@@ -705,15 +928,18 @@ class ReportService
                 }
 
                 $qty            = (int) $item->quantity;
-                $itemSubtotal   = floatval($item->subtotal);
+                $itemSubtotal   = $item->subtotal !== null
+                    ? floatval($item->subtotal)
+                    : ($qty * floatval($item->price ?? 0));
                 $saleGrossItems += $itemSubtotal;
                 $saleItemCount++;
 
                 if ($item->cost_price !== null) {
-                    $unitCost      = floatval($item->cost_price);
-                    $itemCost      = $qty * $unitCost;
-                    $saleKnownCogs += $itemCost;
-                    $saleRecCogs   += $itemCost;
+                    $unitCost             = floatval($item->cost_price);
+                    $itemCost             = $qty * $unitCost;
+                    $saleKnownCogs       += $itemCost;
+                    $saleRecCogs         += $itemCost;
+                    $saleItemGrossProfit += ($itemSubtotal - $itemCost);
                     $saleRecItems++;
                 } else {
                     $product = ($item->product && ($tenantId === null || (int) $item->product->tenant_id === (int) $tenantId))
@@ -721,10 +947,11 @@ class ReportService
                         : null;
 
                     if ($product !== null && $product->cost_price !== null) {
-                        $unitCost      = floatval($product->cost_price);
-                        $itemCost      = $qty * $unitCost;
-                        $saleKnownCogs += $itemCost;
-                        $saleEstCogs   += $itemCost;
+                        $unitCost             = floatval($product->cost_price);
+                        $itemCost             = $qty * $unitCost;
+                        $saleKnownCogs       += $itemCost;
+                        $saleEstCogs         += $itemCost;
+                        $saleItemGrossProfit += ($itemSubtotal - $itemCost);
                         $saleEstItems++;
                     } else {
                         $saleUnavItems++;
@@ -763,6 +990,7 @@ class ReportService
             $totalKnownCogs        += $saleKnownCogs;
             $totalRecordedCogs     += $saleRecCogs;
             $totalEstimatedCogs    += $saleEstCogs;
+            $totalItemGrossProfit  += $saleItemGrossProfit;
             $totalItemsCount       += $saleItemCount;
             $totalRecordedItems    += $saleRecItems;
             $totalEstimatedItems   += $saleEstItems;
@@ -780,6 +1008,7 @@ class ReportService
                 $buckets[$bucketKey]['_known_cogs']        += $saleKnownCogs;
                 $buckets[$bucketKey]['_recorded_cogs']     += $saleRecCogs;
                 $buckets[$bucketKey]['_estimated_cogs']    += $saleEstCogs;
+                $buckets[$bucketKey]['_item_gross_profit'] += $saleItemGrossProfit;
                 $buckets[$bucketKey]['_transactions']      += 1;
                 $buckets[$bucketKey]['_total_items']       += $saleItemCount;
                 $buckets[$bucketKey]['_recorded_items']    += $saleRecItems;
@@ -818,6 +1047,7 @@ class ReportService
             $bKnownCogs       = round($bucket['_known_cogs'], 2);
             $bRecCogs         = round($bucket['_recorded_cogs'], 2);
             $bEstCogs         = round($bucket['_estimated_cogs'], 2);
+            $bItemGrossProfit = round($bucket['_item_gross_profit'], 2);
 
             if ($bTransactions === 0) {
                 $bCostStatus  = 'no_sales';
@@ -832,16 +1062,16 @@ class ReportService
             } elseif ($bEstItems > 0) {
                 $bCostStatus  = 'estimated';
                 $bCogs        = $bKnownCogs;
-                $bGrossProfit = round($bNetRevenue - $bKnownCogs, 2);
-                $bGrossMargin = $bNetRevenue > 0
-                    ? round((($bNetRevenue - $bKnownCogs) / $bNetRevenue) * 100, 2)
+                $bGrossProfit = $bItemGrossProfit;
+                $bGrossMargin = $bCogs > 0
+                    ? round(($bGrossProfit / $bCogs) * 100, 2)
                     : 0.0;
             } else {
                 $bCostStatus  = 'recorded';
                 $bCogs        = $bKnownCogs;
-                $bGrossProfit = round($bNetRevenue - $bKnownCogs, 2);
-                $bGrossMargin = $bNetRevenue > 0
-                    ? round((($bNetRevenue - $bKnownCogs) / $bNetRevenue) * 100, 2)
+                $bGrossProfit = $bItemGrossProfit;
+                $bGrossMargin = $bCogs > 0
+                    ? round(($bGrossProfit / $bCogs) * 100, 2)
                     : 0.0;
             }
 
@@ -897,6 +1127,7 @@ class ReportService
         $sKnownCogs       = round($totalKnownCogs, 2);
         $sRecCogs         = round($totalRecordedCogs, 2);
         $sEstCogs         = round($totalEstimatedCogs, 2);
+        $sItemGrossProfit = round($totalItemGrossProfit, 2);
 
         if ($totalTransactions === 0) {
             $overallCostStatus = 'no_sales';
@@ -911,16 +1142,16 @@ class ReportService
         } elseif ($totalEstimatedItems > 0) {
             $overallCostStatus = 'estimated';
             $sTotalCogs        = $sKnownCogs;
-            $sGrossProfit      = round($sNetRevenue - $sKnownCogs, 2);
-            $sGrossMargin      = $sNetRevenue > 0
-                ? round((($sNetRevenue - $sKnownCogs) / $sNetRevenue) * 100, 2)
+            $sGrossProfit      = $sItemGrossProfit;
+            $sGrossMargin      = $sTotalCogs > 0
+                ? round(($sGrossProfit / $sTotalCogs) * 100, 2)
                 : 0.0;
         } else {
             $overallCostStatus = 'recorded';
             $sTotalCogs        = $sKnownCogs;
-            $sGrossProfit      = round($sNetRevenue - $sKnownCogs, 2);
-            $sGrossMargin      = $sNetRevenue > 0
-                ? round((($sNetRevenue - $sKnownCogs) / $sNetRevenue) * 100, 2)
+            $sGrossProfit      = $sItemGrossProfit;
+            $sGrossMargin      = $sTotalCogs > 0
+                ? round(($sGrossProfit / $sTotalCogs) * 100, 2)
                 : 0.0;
         }
 
@@ -1021,6 +1252,7 @@ class ReportService
             '_known_cogs'        => 0.0,
             '_recorded_cogs'     => 0.0,
             '_estimated_cogs'    => 0.0,
+            '_item_gross_profit' => 0.0,
             '_transactions'      => 0,
             '_total_items'       => 0,
             '_recorded_items'    => 0,

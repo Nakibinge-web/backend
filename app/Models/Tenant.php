@@ -23,7 +23,9 @@ class Tenant extends Model
         'address',
         'receipt_color',
         'logo_path',
+        'logo_data',
         'signature_path',
+        'signature_data',
         'tagline',
         'tin',
         'website',
@@ -61,6 +63,11 @@ class Tenant extends Model
         'contacts'                => 'array',
         'enabled_modules'         => 'array',
         'subscription_expires_at' => 'datetime',
+    ];
+
+    protected $hidden = [
+        'logo_data',
+        'signature_data',
     ];
 
     protected $appends = [
@@ -122,14 +129,18 @@ class Tenant extends Model
     /**
      * Compute the new expiry timestamp for a subscription purchase.
      *
-     * When the tenant is already active on the same package with remaining time,
-     * the new cycle's days are stacked on top of the current expiration date.
+     * - Renewing the exact same active package stacks the new cycle's days on top
+     *   of the remaining expiration date.
+     * - Changing/switching to a different package cancels all remaining days from
+     *   the previous package and starts a fresh period with only the new plan's days.
      */
     public function calculateExtendedExpiry(string $planId, ?string $billingCycle = 'monthly'): Carbon
     {
         $durationDays = self::durationDaysForCycle($billingCycle);
-        $currentPlan  = strtolower(trim((string) $this->subscription_plan));
-        $targetPlan   = strtolower(trim($planId));
+        $currentPlan  = \App\Services\SubscriptionService::slugForPlan($this->subscription_plan)
+            ?? strtolower(trim((string) $this->subscription_plan));
+        $targetPlan   = \App\Services\SubscriptionService::slugForPlan($planId)
+            ?? strtolower(trim($planId));
         $now          = Carbon::now();
 
         if (
@@ -142,12 +153,18 @@ class Tenant extends Model
             return Carbon::parse($this->subscription_expires_at)->addDays($durationDays);
         }
 
+        // Different package (or expired/new): cancel previous remaining days and start fresh
         return $now->copy()->addDays($durationDays);
     }
 
     public function applySubscriptionPurchase(string $planId, ?string $billingCycle = 'monthly'): Carbon
     {
-        $targetPlan = strtolower(trim($planId));
+        $previousPlanSlug = \App\Services\SubscriptionService::slugForPlan($this->subscription_plan)
+            ?? strtolower(trim((string) $this->subscription_plan));
+        $previousRemainingDays = $this->remainingSubscriptionDays();
+        $targetPlan = \App\Services\SubscriptionService::slugForPlan($planId)
+            ?? strtolower(trim($planId));
+        $isPlanSwitch = $previousPlanSlug !== '' && $previousPlanSlug !== $targetPlan;
         $expiresAt  = $this->calculateExtendedExpiry($targetPlan, $billingCycle);
         $planDef    = \App\Services\SubscriptionService::getPlanDefinition($targetPlan);
 
@@ -163,11 +180,15 @@ class Tenant extends Model
 
         $this->update($updates);
 
+        $reason = $isPlanSwitch && $previousRemainingDays > 0
+            ? "Switched plan from {$previousPlanSlug} to {$targetPlan} ({$billingCycle}); cancelled {$previousRemainingDays} remaining days from previous plan"
+            : "Tenant subscribed to {$targetPlan} ({$billingCycle})";
+
         try {
             app(\App\Services\SubscriptionService::class)->syncFromTenant(
                 $this,
                 $billingCycle,
-                "Tenant subscribed to {$targetPlan} ({$billingCycle})"
+                $reason
             );
         } catch (\Throwable $e) {
             // Keep checkout resilient if developer subscription tables are absent
@@ -190,7 +211,7 @@ class Tenant extends Model
     public function expiredSubscriptionMessage(bool $isOwner = true): string
     {
         if ($isOwner) {
-            return 'Your subscription period has ended. Please subscribe to a plan to continue using StockPro.';
+            return 'Your subscription period has ended. Please subscribe to a plan to continue using Catalog Plus.';
         }
 
         return 'Your business subscription period has ended. Please subscribe to a plan or ask your business owner to subscribe to continue using the application.';
@@ -246,22 +267,47 @@ class Tenant extends Model
 
     public function getLogoUrlAttribute(): ?string
     {
-        return $this->resolvePublicFileUrl($this->logo_path);
+        return $this->resolveBrandingAssetUrl('logo', $this->logo_path, $this->logo_data);
     }
 
     public function getSignatureUrlAttribute(): ?string
     {
-        return $this->resolvePublicFileUrl($this->signature_path);
+        return $this->resolveBrandingAssetUrl('signature', $this->signature_path, $this->signature_data);
     }
 
-    private function resolvePublicFileUrl(?string $path): ?string
+    private function resolveBrandingAssetUrl(string $type, ?string $path, ?string $inlineData): ?string
     {
-        if (!$path) {
+        if ($path && (filter_var($path, FILTER_VALIDATE_URL) || str_starts_with($path, 'data:image/'))) {
+            return $path;
+        }
+
+        if (!$path && !$inlineData) {
             return null;
         }
 
-        if (filter_var($path, FILTER_VALIDATE_URL) || str_starts_with($path, 'data:image/')) {
-            return $path;
+        if ($this->id) {
+            $fingerprint = substr(md5((string) ($path ?: '') . '|' . ($this->updated_at?->getTimestamp() ?? '')), 0, 10);
+            $url = url("/api/media/tenants/{$this->id}/{$type}?v={$fingerprint}");
+
+            $isHttps = false;
+            try {
+                $req = request();
+                $isHttps = $req->isSecure()
+                    || strtolower((string) $req->header('X-Forwarded-Proto')) === 'https'
+                    || str_starts_with((string) config('app.url'), 'https://');
+            } catch (\Throwable $e) {
+                $isHttps = str_starts_with((string) config('app.url'), 'https://');
+            }
+
+            if ($isHttps && str_starts_with($url, 'http://')) {
+                $url = 'https://' . substr($url, 7);
+            }
+
+            return $url;
+        }
+
+        if ($inlineData && str_starts_with($inlineData, 'data:image/')) {
+            return $inlineData;
         }
 
         /** @var FilesystemAdapter $disk */

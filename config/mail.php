@@ -112,7 +112,7 @@ return [
 
     'from' => [
         'address' => env('MAIL_FROM_ADDRESS', env('MAIL_USERNAME', 'hello@example.com')),
-        'name' => env('MAIL_FROM_NAME', 'StockPro'),
+        'name' => env('MAIL_FROM_NAME', 'Catalog Plus'),
     ],
 
 ];

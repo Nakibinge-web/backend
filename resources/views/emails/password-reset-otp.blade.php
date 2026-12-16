@@ -18,12 +18,12 @@
 <body>
     <div class="container">
         <div class="header">
-            <h2>StockPro Password Reset</h2>
+            <h2>Catalog Plus Password Reset</h2>
             <p>Workspace: {{ $tenantName }}</p>
         </div>
         <div class="content">
             <p>Hello <strong>{{ $userName }}</strong>,</p>
-            <p>We received a request to reset the owner password for your <strong>{{ $tenantName }}</strong> workspace on StockPro. Use the One-Time Password (OTP) below to verify your identity:</p>
+            <p>We received a request to reset the owner password for your <strong>{{ $tenantName }}</strong> workspace on Catalog Plus. Use the One-Time Password (OTP) below to verify your identity:</p>
 
             <div class="otp-box">
                 <div class="otp-code">{{ $otp }}</div>
@@ -33,7 +33,7 @@
             <p class="meta">If you did not request a password reset, you can safely ignore this email — your account password will remain unchanged.</p>
         </div>
         <div class="footer">
-            StockPro Inventory &amp; Sales Management &bull; Multi-tenant Isolated Security
+            Catalog Plus Inventory &amp; Sales Management &bull; Multi-tenant Isolated Security
         </div>
     </div>
 </body>

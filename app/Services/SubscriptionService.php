@@ -433,10 +433,10 @@ class SubscriptionService
             $billingCycle = $options['billing_cycle'] ?? $sub->billing_cycle;
             $isComplimentary = $options['is_complimentary'] ?? false;
             $expiresAt = $newPlanName === 'Free'
-                ? now()->addDays(30)
+                ? now()->addDays(Tenant::MONTHLY_DAYS)
                 : ($newPlanName === 'Trial'
                     ? now()->addDays(14)
-                    : ($billingCycle === 'yearly' ? now()->addYear() : now()->addMonth()));
+                    : ($billingCycle === 'yearly' ? now()->addDays(Tenant::ANNUAL_DAYS) : now()->addDays(Tenant::MONTHLY_DAYS)));
 
             $sub->update([
                 'plan_name'        => $newPlanName,
@@ -556,10 +556,11 @@ class SubscriptionService
             $oldStatus = $existing?->status;
 
             if ($existing) {
+                $isPlanChange = strcasecmp((string) $oldPlan, (string) $resolvedPlan) !== 0;
                 $existing->update([
                     'plan_name'     => $resolvedPlan,
                     'status'        => $normalizedStatus,
-                    'starts_at'     => $existing->starts_at ?? now(),
+                    'starts_at'     => $isPlanChange ? now() : ($existing->starts_at ?? now()),
                     'expires_at'    => $targetExpiresAt,
                     'max_users'     => $planDef['max_users'],
                     'max_products'  => $planDef['max_products'],
@@ -568,7 +569,7 @@ class SubscriptionService
                     'billing_cycle' => $cycle,
                 ]);
                 $sub = $existing->fresh();
-                $eventType = $oldPlan !== $resolvedPlan ? 'plan_changed' : 'renewed';
+                $eventType = $isPlanChange ? 'plan_changed' : 'renewed';
             } else {
                 $sub = TenantSubscription::create([
                     'tenant_id'        => $tenant->id,

@@ -22,11 +22,22 @@ use App\Http\Controllers\NexumPayController;
 
 // Public routes — no token required
 Route::post('/login', [AuthController::class, 'login']);
-Route::post('/register', [AuthController::class, 'register'])->name('api.register');
-Route::post('/contact', [ContactController::class, 'submit']);
+Route::post('/register', [AuthController::class, 'register'])
+    ->middleware('throttle:auth-register')
+    ->name('api.register');
+Route::post('/contact', [ContactController::class, 'submit'])
+    ->middleware('throttle:contact');
+
+// Public tenant branding assets (logo & digital signature) — works without storage symlink & on ephemeral production hosts
+Route::middleware('throttle:media')->group(function () {
+    Route::get('/media/tenants/{tenant}/{type}', [\App\Http\Controllers\SettingsController::class, 'serveTenantMedia'])
+        ->whereIn('type', ['logo', 'signature']);
+    Route::get('/media/public/{path}', [\App\Http\Controllers\SettingsController::class, 'servePublicMedia'])
+        ->where('path', '(logos|signatures)/[A-Za-z0-9._-]+');
+});
 
 // Owner Forgot Password (Multi-step OTP flow with Tenant Isolation)
-Route::prefix('forgot-password')->group(function () {
+Route::prefix('forgot-password')->middleware('throttle:auth-otp')->group(function () {
     Route::post('/send-otp', [AuthController::class, 'sendForgotPasswordOtp']);
     Route::post('/verify-otp', [AuthController::class, 'verifyForgotPasswordOtp']);
     Route::post('/reset-password', [AuthController::class, 'resetForgotPassword']);
@@ -34,26 +45,36 @@ Route::prefix('forgot-password')->group(function () {
 
 // NexumPay Payment Gateway routes (Subscription & Mobile Money Collections)
 Route::prefix('nexumpay')->group(function () {
-    Route::get('/plans', [NexumPayController::class, 'plans']);
-    Route::get('/config-check', [NexumPayController::class, 'configCheck']);
-    Route::post('/initiate', [NexumPayController::class, 'initiate']);
-    Route::get('/status/{reference}', [NexumPayController::class, 'status']);
-    Route::post('/simulate/{reference}', [NexumPayController::class, 'simulate']);
-    Route::post('/webhook', [NexumPayController::class, 'webhook']);
+    Route::middleware('throttle:payments-status')->group(function () {
+        Route::get('/plans', [NexumPayController::class, 'plans']);
+        Route::get('/config-check', [NexumPayController::class, 'configCheck']);
+        Route::get('/status/{reference}', [NexumPayController::class, 'status']);
+    });
+    Route::middleware('throttle:payments-initiate')->group(function () {
+        Route::post('/initiate', [NexumPayController::class, 'initiate']);
+        Route::post('/fail/{reference}', [NexumPayController::class, 'markFailed']);
+        Route::post('/simulate/{reference}', [NexumPayController::class, 'simulate']);
+    });
+    Route::post('/webhook', [NexumPayController::class, 'webhook'])
+        ->middleware('throttle:payments-webhook');
 });
 
 // MTN MoMo Direct Payment Gateway routes
 Route::prefix('momo')->group(function () {
-    Route::get('/plans', [MomoPaymentController::class, 'plans']);
-    Route::get('/config-check', [MomoPaymentController::class, 'configCheck']);
-    Route::post('/initiate', [MomoPaymentController::class, 'initiate']);
-    Route::get('/status/{referenceId}', [MomoPaymentController::class, 'status']);
-    Route::post('/webhook', [MomoPaymentController::class, 'webhook']);
+    Route::middleware('throttle:payments-status')->group(function () {
+        Route::get('/plans', [MomoPaymentController::class, 'plans']);
+        Route::get('/config-check', [MomoPaymentController::class, 'configCheck']);
+        Route::get('/status/{referenceId}', [MomoPaymentController::class, 'status']);
+    });
+    Route::post('/initiate', [MomoPaymentController::class, 'initiate'])
+        ->middleware('throttle:payments-initiate');
+    Route::post('/webhook', [MomoPaymentController::class, 'webhook'])
+        ->middleware('throttle:payments-webhook');
 });
 
 
-// All other routes require a valid Sanctum token + tenant resolution
-Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
+// All other routes require a valid Sanctum token + per-user API rate limit + tenant resolution
+Route::middleware(['auth:sanctum', 'throttle:api', 'tenant'])->group(function () {
 
     // Auth
     Route::post('/logout', [AuthController::class, 'logout']);
@@ -177,7 +198,7 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
         Route::get('/lookup-code',  [ProductController::class, 'lookupByCode']);
         Route::get('/',             [ProductController::class, 'index']);
         Route::post('/',            [ProductController::class, 'store']);
-        Route::post('/bulk',        [ProductController::class, 'bulkStore']);
+        Route::post('/bulk',        [ProductController::class, 'bulkStore'])->middleware('throttle:api-writes');
         Route::get('/{product}',    [ProductController::class, 'show']);
         Route::put('/{product}',    [ProductController::class, 'update']);
         Route::delete('/{product}', [ProductController::class, 'destroy']);
@@ -195,7 +216,7 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
         Route::get('/yearly-report',   [SaleController::class, 'getYearlyReport']);
         Route::get('/revenue-profit',  [SaleController::class, 'getRevenueProfitAnalytics']);
 
-        Route::post('/bulk',   [SaleController::class, 'bulkStore']);
+        Route::post('/bulk',   [SaleController::class, 'bulkStore'])->middleware('throttle:api-writes');
         Route::get('/',        [SaleController::class, 'index']);
         Route::post('/',       [SaleController::class, 'store']);
         Route::get('/{sale}',  [SaleController::class, 'show']);
@@ -237,10 +258,10 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
     // AI Assistant
     Route::middleware('module:ai')->group(function () {
         Route::get('/ai/status',    [\App\Http\Controllers\AiController::class, 'status']);
-        Route::put('/ai/provider',  [\App\Http\Controllers\AiController::class, 'updateProvider']);
+        Route::put('/ai/provider',  [\App\Http\Controllers\AiController::class, 'updateProvider'])->middleware('throttle:ai');
         Route::get('/ai/chats',     [\App\Http\Controllers\AiController::class, 'history']);
         Route::delete('/ai/chats',  [\App\Http\Controllers\AiController::class, 'clearHistory']);
-        Route::post('/ai/chat',     [\App\Http\Controllers\AiController::class, 'chat']);
+        Route::post('/ai/chat',     [\App\Http\Controllers\AiController::class, 'chat'])->middleware('throttle:ai');
     });
 
     // Stock Movements
@@ -256,8 +277,8 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
     // Report Preferences & Automation
     Route::middleware('module:reports')->group(function () {
         Route::post('report-preferences/check-due', [\App\Http\Controllers\ReportPreferenceController::class, 'checkDue']);
-        Route::post('report-preferences/{id}/run-now', [\App\Http\Controllers\ReportPreferenceController::class, 'runNow']);
-        Route::post('report-preferences/{id}/execute-due', [\App\Http\Controllers\ReportPreferenceController::class, 'executeDue']);
+        Route::post('report-preferences/{id}/run-now', [\App\Http\Controllers\ReportPreferenceController::class, 'runNow'])->middleware('throttle:api-writes');
+        Route::post('report-preferences/{id}/execute-due', [\App\Http\Controllers\ReportPreferenceController::class, 'executeDue'])->middleware('throttle:api-writes');
         Route::apiResource('report-preferences', \App\Http\Controllers\ReportPreferenceController::class);
 
         // Saved / Generated Reports Archive
@@ -272,10 +293,13 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
     Route::prefix('reports')->group(function () {
         Route::get('/revenue-profit', [SaleController::class, 'getRevenueProfitAnalytics']);
         Route::get('/generated', [\App\Http\Controllers\ReportExportController::class, 'listGeneratedReports']);
-        Route::get('/generated/{id}/export', [\App\Http\Controllers\ReportExportController::class, 'exportGeneratedReport'])->name('reports.export-generated');
-        Route::match(['get', 'post'], '/overview/export', [\App\Http\Controllers\ReportExportController::class, 'exportOverviewReport']);
-        Route::match(['get', 'post'], '/sales/export', [\App\Http\Controllers\ReportExportController::class, 'exportSalesReport']);
-        Route::match(['get', 'post'], '/purchases/export', [\App\Http\Controllers\ReportExportController::class, 'exportPurchasesReport']);
+        Route::middleware('throttle:exports')->group(function () {
+            Route::get('/generated/{id}/export', [\App\Http\Controllers\ReportExportController::class, 'exportGeneratedReport'])->name('reports.export-generated');
+            Route::match(['get', 'post'], '/overview/export', [\App\Http\Controllers\ReportExportController::class, 'exportOverviewReport']);
+            Route::match(['get', 'post'], '/sold-items/export', [\App\Http\Controllers\ReportExportController::class, 'exportSoldItemsReport']);
+            Route::match(['get', 'post'], '/sales/export', [\App\Http\Controllers\ReportExportController::class, 'exportSalesReport']);
+            Route::match(['get', 'post'], '/purchases/export', [\App\Http\Controllers\ReportExportController::class, 'exportPurchasesReport']);
+        });
     });
 
     // Business Settings
@@ -286,8 +310,8 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
     });
 });
 
-// Developer Portal Routes — guarded by Sanctum and EnsureDeveloper (bypasses EnsureTenantMiddleware)
-Route::prefix('developer')->middleware(['auth:sanctum', 'developer'])->group(function () {
+// Developer Portal Routes — guarded by Sanctum, rate limiter, and EnsureDeveloper (bypasses EnsureTenantMiddleware)
+Route::prefix('developer')->middleware(['auth:sanctum', 'throttle:developer', 'developer'])->group(function () {
     Route::get('/ping', function () {
         return response()->json(['success' => true, 'message' => 'Developer portal authorized.']);
     });
@@ -323,6 +347,7 @@ Route::prefix('developer')->middleware(['auth:sanctum', 'developer'])->group(fun
         Route::get('/subscriptions', [\App\Http\Controllers\Developer\DeveloperSubscriptionController::class, 'index']);
         Route::get('/subscriptions/{id}', [\App\Http\Controllers\Developer\DeveloperSubscriptionController::class, 'show']);
         Route::get('/tenants/{id}/subscription', [\App\Http\Controllers\Developer\DeveloperSubscriptionController::class, 'tenantSubscription']);
+        Route::get('/payments', [\App\Http\Controllers\Developer\DeveloperPaymentController::class, 'index']);
     });
 
     // Subscription Mutations: Trial Extension & Plan Change (requires developer.subscriptions.manage)

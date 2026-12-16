@@ -65,7 +65,9 @@ class LogApiRequests
             $errorMessage = null;
 
             if ($statusCode >= 400) {
-                $errorType = $statusCode >= 500 ? 'ServerError' : 'ClientError';
+                $errorType = $statusCode >= 500
+                    ? 'ServerError'
+                    : ($statusCode === 429 ? 'RateLimitExceeded' : 'ClientError');
 
                 // Try to extract sanitized message from JSON response
                 $content = $response->getContent();
@@ -115,9 +117,20 @@ class LogApiRequests
 
             $durationMs = round((microtime(true) - $startTime) * 1000, 2);
             $statusCode = 500;
+            $rawMessage = $e->getMessage() ?: 'Unauthenticated.';
 
             if ($e instanceof \Illuminate\Auth\AuthenticationException) {
                 $statusCode = 401;
+            } elseif ($e instanceof \Illuminate\Http\Exceptions\HttpResponseException) {
+                $response = $e->getResponse();
+                $statusCode = $response->getStatusCode();
+                $content = $response->getContent();
+                if ($content) {
+                    $decoded = json_decode($content, true);
+                    if (is_array($decoded) && isset($decoded['message'])) {
+                        $rawMessage = (string) $decoded['message'];
+                    }
+                }
             } elseif ($e instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
                 $statusCode = $e->getStatusCode();
             } elseif ($e instanceof \Illuminate\Validation\ValidationException) {
@@ -139,8 +152,8 @@ class LogApiRequests
                 'user_agent'     => substr((string) $request->userAgent(), 0, 255),
                 'user_id'        => $userId,
                 'tenant_id'      => $tenantId,
-                'error_type'     => class_basename($e),
-                'error_message'  => $this->sanitizeErrorMessage($e->getMessage() ?: 'Unauthenticated.'),
+                'error_type'     => $statusCode === 429 ? 'RateLimitExceeded' : class_basename($e),
+                'error_message'  => $this->sanitizeErrorMessage($rawMessage),
                 'created_at'     => now(),
             ]);
         } catch (\Throwable $loggingError) {
