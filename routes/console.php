@@ -8,8 +8,8 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-Schedule::command('reports:generate-automated')->everyMinute();
-Schedule::command('telemetry:prune')->daily();
+Schedule::command('reports:generate-automated')->everyMinute()->withoutOverlapping(10);
+Schedule::command('telemetry:prune')->daily()->withoutOverlapping(60);
 
 Artisan::command('developer:grant {email : The user email to update} {--revoke : Remove the developer role instead of granting it}', function (string $email) {
     $user = \App\Models\User::where('email', $email)->first();

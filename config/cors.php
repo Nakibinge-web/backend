@@ -26,7 +26,7 @@ return [
             'http://127.0.0.1:3001',
             'http://127.0.0.1:3002',
             'http://127.0.0.1:3003',
-            'https://frontend-flax-nine-6iu2dl9cx6.vercel.app',
+            'https://catalog-plus-frontend.nakibingecollins1.workers.dev',
         ]
     )))),
 
