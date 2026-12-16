@@ -20,8 +20,10 @@ RUN install-php-extensions \
         exif \
         pcntl
 
-# Enable Apache modules needed by Laravel's public/.htaccess
-RUN a2enmod rewrite headers
+# Ensure only mpm_prefork is loaded (required by mod_php) and enable rewrite/headers
+RUN a2dismod mpm_event mpm_worker 2>/dev/null || true \
+    && rm -f /etc/apache2/mods-enabled/mpm_event.* /etc/apache2/mods-enabled/mpm_worker.* \
+    && a2enmod mpm_prefork rewrite headers
 
 # Configure Apache DocumentRoot -> /var/www/html/public and production PHP settings
 COPY docker/apache-vhost.conf /etc/apache2/sites-available/000-default.conf
@@ -63,10 +65,11 @@ RUN composer dump-autoload --no-dev --optimize \
     && chown -R www-data:www-data storage bootstrap/cache \
     && chmod -R ug+rwx storage bootstrap/cache
 
-# Install entrypoint script (normalize Windows CRLF -> LF safely)
+# Install entrypoint script (normalize Windows CRLF -> LF safely) and verify Apache config
 COPY docker/railway-entrypoint.sh /usr/local/bin/railway-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/railway-entrypoint.sh \
-    && chmod +x /usr/local/bin/railway-entrypoint.sh
+    && chmod +x /usr/local/bin/railway-entrypoint.sh \
+    && apache2ctl -t
 
 EXPOSE 8080
 

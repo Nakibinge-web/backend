@@ -16,6 +16,7 @@ ROLE="${1:-${SERVICE_ROLE:-web}}"
 
 case "$ROLE" in
   web)
+    rm -f /etc/apache2/mods-enabled/mpm_event.* /etc/apache2/mods-enabled/mpm_worker.*
     APP_PORT="${PORT:-8080}"
     sed -ri "s/^Listen [0-9]+/Listen ${APP_PORT}/" /etc/apache2/ports.conf
     sed -ri "s/<VirtualHost \*:[0-9]+>/<VirtualHost *:${APP_PORT}>/" /etc/apache2/sites-available/000-default.conf
