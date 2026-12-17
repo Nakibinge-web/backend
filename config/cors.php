@@ -27,6 +27,8 @@ return [
             'http://127.0.0.1:3002',
             'http://127.0.0.1:3003',
             'https://catalog-plus-frontend.nakibingecollins1.workers.dev',
+            'https://catalogplus.app',
+            'https://www.catalogplus.app',
         ]
     )))),
 
