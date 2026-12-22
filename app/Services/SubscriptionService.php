@@ -28,9 +28,9 @@ class SubscriptionService
             ],
         ],
         'Trial' => [
-            'name'         => 'Trial',
-            'slug'         => 'trial',
-            'max_users'    => 5,
+            'name'         => 'Free',
+            'slug'         => 'free',
+            'max_users'    => null,
             'max_products' => 500,
             'price'        => 0.00,
             'currency'     => 'UGX',
@@ -124,6 +124,10 @@ class SubscriptionService
         $clean = preg_replace('/\s+plan$/', '', $clean);
         $normalized = str_replace(['_', '-'], ' ', $clean);
         $normalized = preg_replace('/\s+/', ' ', trim($normalized));
+
+        if (in_array($normalized, ['free', 'trial', 'free trial', 'trialing'], true)) {
+            return 'Free';
+        }
 
         if (in_array($normalized, ['b+', 'business+', 'business plus', 'business plus (b+)'], true)) {
             return 'Business Plus';
@@ -305,7 +309,8 @@ class SubscriptionService
     }
 
     /**
-     * Get or initialize a default 14-day trial subscription for a tenant.
+     * Get or initialize a default 30-day Free tier subscription for a tenant.
+     * Note: Trial tier is unified with the Free tier.
      */
     public function getOrCreateSubscription(Tenant $tenant): TenantSubscription
     {
@@ -315,14 +320,15 @@ class SubscriptionService
         }
 
         return DB::transaction(function () use ($tenant) {
-            $plan = self::PLANS['Trial'];
+            $plan = self::PLANS['Free'];
+            $expiresAt = $tenant->subscription_expires_at ?? now()->addDays(Tenant::MONTHLY_DAYS);
 
             $sub = TenantSubscription::create([
                 'tenant_id'        => $tenant->id,
-                'plan_name'        => 'Trial',
+                'plan_name'        => 'Free',
                 'status'           => 'trialing',
                 'starts_at'        => now(),
-                'expires_at'       => now()->addDays(14),
+                'expires_at'       => $expiresAt,
                 'max_users'        => $plan['max_users'],
                 'max_products'     => $plan['max_products'],
                 'price'            => $plan['price'],
@@ -336,15 +342,15 @@ class SubscriptionService
                 'actor_id'    => null,
                 'event_type'  => 'created',
                 'from_plan'   => null,
-                'to_plan'     => 'Trial',
+                'to_plan'     => 'Free',
                 'from_status' => null,
                 'to_status'   => 'trialing',
-                'reason'      => 'Initial tenant trial provisioning',
+                'reason'      => 'Initial 30-day Free tier provisioning',
                 'properties'  => ['expires_at' => $sub->expires_at->toIso8601String()],
                 'created_at'  => now(),
             ]);
 
-            AuditLogService::log('subscription.created', "Provisioned 14-day trial for tenant {$tenant->name}", [
+            AuditLogService::log('subscription.created', "Provisioned 30-day Free tier for tenant {$tenant->name}", [
                 'tenant_id'   => $tenant->id,
                 'target_type' => TenantSubscription::class,
                 'target_id'   => $sub->id,

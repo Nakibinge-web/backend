@@ -74,8 +74,14 @@ class Tenant extends Model
         'logo_url',
         'signature_url',
         'is_subscription_expired',
+        'remaining_subscription_days',
         'plan_limits',
     ];
+
+    public function getRemainingSubscriptionDaysAttribute(): int
+    {
+        return $this->remainingSubscriptionDays();
+    }
 
     public function getPlanLimitsAttribute(): array
     {

@@ -229,4 +229,42 @@ class PackageEntitlementsTest extends TestCase
             'password_confirmation' => 'Password1!',
         ])->assertStatus(422);
     }
+
+    public function test_trial_tier_is_unified_with_30_day_free_tier_and_exposes_remaining_days(): void
+    {
+        $this->createRole('owner');
+
+        $res = $this->postJson('/api/register', [
+            'business_name'         => 'Trial Unified Shop',
+            'name'                  => 'Sarah Trial',
+            'username'              => 'sarah_trial_free',
+            'email'                 => 'sarah.trial@example.test',
+            'password'              => 'Password1!',
+            'password_confirmation' => 'Password1!',
+            'subscription_plan'     => 'trial',
+        ])->assertStatus(201);
+
+        $res->assertJsonPath('user.tenant.subscription_plan', 'free');
+        $res->assertJsonPath('user.tenant.subscription_status', 'trial');
+        $this->assertGreaterThanOrEqual(29, (int) $res->json('user.tenant.remaining_subscription_days'));
+
+        $this->assertSame('Free', SubscriptionService::resolvePlanKey('trial'));
+        $this->assertSame('free', SubscriptionService::slugForPlan('trial'));
+
+        // Deleting all users for that tenant and re-registering with the same email succeeds cleanly
+        $tenantId = (int) $res->json('user.tenant.id');
+        User::withoutGlobalScopes()->where('tenant_id', $tenantId)->delete();
+
+        $reregister = $this->postJson('/api/register', [
+            'business_name'         => 'Trial Unified Shop Reborn',
+            'name'                  => 'Sarah Reborn',
+            'username'              => 'sarah_reborn_01',
+            'email'                 => 'sarah.trial@example.test',
+            'password'              => 'Password1!',
+            'password_confirmation' => 'Password1!',
+        ])->assertStatus(201);
+
+        $reregister->assertJsonPath('user.tenant.subscription_plan', 'free');
+        $this->assertGreaterThanOrEqual(29, (int) $reregister->json('user.tenant.remaining_subscription_days'));
+    }
 }

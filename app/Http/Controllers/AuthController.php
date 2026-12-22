@@ -378,14 +378,30 @@ class AuthController extends Controller
             // Ignore if table/columns not migrated yet
         }
 
+        // Guard against an existing tenant row with the same email (e.g. orphaned tenant after manual user cleanup)
+        $existingTenant = Tenant::whereRaw('LOWER(email) = ?', [$normalizedEmail])->first();
+        if ($existingTenant) {
+            $hasUsers = User::withoutGlobalScopes()->where('tenant_id', $existingTenant->id)->exists();
+            if ($hasUsers) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This email address is already registered to another business. Please use a different email.',
+                    'errors'  => ['email' => ['This email address is already registered to another business. Please use a different email.']],
+                ], 422);
+            }
+            $existingTenant->delete();
+        }
+
         $tenantAttributes = [
             'name'      => $request->business_name,
             'email'     => $request->email,
             'phone'     => $request->phone,
             'address'   => $request->address,
             'logo_path' => $logoPath,
-            'logo_data' => $logoData,
         ];
+        if (\Illuminate\Support\Facades\Schema::hasColumn('tenants', 'logo_data')) {
+            $tenantAttributes['logo_data'] = $logoData;
+        }
 
         if ($paidSub) {
             $planDef = \App\Services\SubscriptionService::getPlanDefinition($paidSub['subscription_plan']);
@@ -400,42 +416,38 @@ class AuthController extends Controller
                 ?: strtolower(trim((string) $request->subscription_plan));
             $planDef  = \App\Services\SubscriptionService::getPlanDefinition($planSlug);
 
-            $tenantAttributes['subscription_plan'] = $planSlug;
-            if ($planSlug === 'free') {
+            // Trial tier is unified with the 30-day Free tier
+            if (in_array($planSlug, ['free', 'trial', 'free_trial'], true)) {
+                $freeDef = \App\Services\SubscriptionService::PLANS['Free'];
+                $tenantAttributes['subscription_plan']       = 'free';
                 $tenantAttributes['subscription_status']     = 'trial';
-                $tenantAttributes['subscription_expires_at'] = now()->addDays(30);
-            } elseif ($planSlug === 'trial') {
-                $tenantAttributes['subscription_status']     = 'trial';
-                $tenantAttributes['subscription_expires_at'] = now()->addDays(14);
+                $tenantAttributes['subscription_expires_at'] = now()->addDays(Tenant::MONTHLY_DAYS);
+                $tenantAttributes['enabled_modules']         = $freeDef['modules'];
             } else {
+                $tenantAttributes['subscription_plan']       = $planSlug;
                 $tenantAttributes['subscription_status']     = 'pending';
                 $tenantAttributes['subscription_expires_at'] = null;
-            }
-            if ($planDef && !empty($planDef['modules'])) {
-                $tenantAttributes['enabled_modules'] = $planDef['modules'];
+                if ($planDef && !empty($planDef['modules'])) {
+                    $tenantAttributes['enabled_modules'] = $planDef['modules'];
+                }
             }
         } else {
-            // First-time registering users start on the 30-day Free package with all features enabled
+            // First-time registering users automatically start on the 30-day Free tier with all features enabled
             $freeDef = \App\Services\SubscriptionService::PLANS['Free'];
             $tenantAttributes['subscription_plan']       = 'free';
             $tenantAttributes['subscription_status']     = 'trial';
-            $tenantAttributes['subscription_expires_at'] = now()->addDays(30);
+            $tenantAttributes['subscription_expires_at'] = now()->addDays(Tenant::MONTHLY_DAYS);
             $tenantAttributes['enabled_modules']         = $freeDef['modules'];
         }
 
-        // Create a new tenant for the user
-        try {
-            $tenant = \App\Models\Tenant::create($tenantAttributes);
-        } catch (\Exception $e) {
-            // Fallback if subscription columns haven't been migrated yet
-            $tenant = \App\Models\Tenant::create([
-                'name'      => $request->business_name,
-                'email'     => $request->email,
-                'phone'     => $request->phone,
-                'address'   => $request->address,
-                'logo_path' => $logoPath,
-            ]);
+        // Only include optional columns that exist on the current tenants table so subscription fields are never stripped
+        foreach (['enabled_modules', 'subscription_plan', 'subscription_status', 'subscription_expires_at'] as $optionalCol) {
+            if (array_key_exists($optionalCol, $tenantAttributes) && !\Illuminate\Support\Facades\Schema::hasColumn('tenants', $optionalCol)) {
+                unset($tenantAttributes[$optionalCol]);
+            }
         }
+
+        $tenant = \App\Models\Tenant::create($tenantAttributes);
 
         try {
             if (!empty($tenant->subscription_plan) || in_array(strtolower((string) $tenant->subscription_status), ['active', 'trial', 'trialing'], true)) {
