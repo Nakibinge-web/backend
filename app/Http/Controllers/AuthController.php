@@ -143,22 +143,16 @@ class AuthController extends Controller
             return back()->withErrors(['login' => 'Business account not found. Please contact support.']);
         }
 
-        if (!$user->hasRole('developer') && $tenant->isSubscriptionExpired()) {
-            RateLimiter::clear($accountKey);
-            RateLimiter::clear($ipKey);
-            $isOwner = $user->hasRole('owner');
-            if ($isApi) {
-                return response()->json($tenant->subscriptionBlockedPayload($isOwner, true), 403);
-            }
-            return back()->withErrors(['login' => $tenant->expiredSubscriptionMessage($isOwner)]);
-        }
+        // Allow users whose subscription expired to sign in so they can access System Settings
+        // and renew/subscribe; all other modules remain locked until payment completes.
+        $isSubscriptionExpired = !$user->hasRole('developer') && $tenant->isSubscriptionExpired();
 
-        // Account is active — log the user in and clear the rate limiter
-        Auth::login($user);
+        // Clear the login rate limiter now that credentials are valid
         RateLimiter::clear($accountKey);
         RateLimiter::clear($ipKey);
 
         if (!$isApi) {
+            Auth::guard('web')->login($user);
             $request->session()->regenerate();
             return redirect()->intended('/');
         }
@@ -166,12 +160,21 @@ class AuthController extends Controller
         $user->load('roles.permissions:id,name', 'tenant');
         $token = $user->createToken('api-token')->plainTextToken;
 
-        return response()->json([
-            'success' => true,
-            'user'    => $user,
-            'token'   => $token,
-            'message' => 'Login successful.',
-        ]);
+        $response = [
+            'success'              => true,
+            'user'                 => $user,
+            'token'                => $token,
+            'subscription_expired' => $isSubscriptionExpired,
+            'message'              => $isSubscriptionExpired
+                ? 'Login successful. Your subscription has expired; please subscribe to a plan in System Settings to unlock your modules.'
+                : 'Login successful.',
+        ];
+
+        if ($isSubscriptionExpired) {
+            $response['renewal_token'] = \Illuminate\Support\Facades\Crypt::encryptString((string) $tenant->id);
+        }
+
+        return response()->json($response);
     }
 
     /**

@@ -31,18 +31,23 @@ class EnsureTenantMiddleware
             return response()->json(['success' => false, 'message' => 'Tenant not found.'], 403);
         }
 
-        if (!$request->is('api/logout') && !$user->hasRole('developer') && $tenant->isSubscriptionExpired()) {
-            return response()->json(
-                $tenant->subscriptionBlockedPayload($user->hasRole('owner'), false),
-                403
-            );
-        }
-
         if ($tenant->status === 'suspended') {
             return response()->json([
                 'success' => false,
                 'message' => 'Your business account has been suspended. Please contact platform administration.',
             ], 403);
+        }
+
+        $allowedWhenExpired = $request->is('api/logout')
+            || $request->is('api/users/me')
+            || $request->is('api/settings')
+            || $request->is('api/settings/*');
+
+        if (!$allowedWhenExpired && !$user->hasRole('developer') && $tenant->isSubscriptionExpired()) {
+            return response()->json(
+                $tenant->subscriptionBlockedPayload($user->hasRole('owner'), false),
+                403
+            );
         }
 
         // Store tenant on the request for controllers to access

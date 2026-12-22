@@ -52,7 +52,10 @@ class SettingsController extends Controller
                 'enabled_modules' => $tenant->enabled_modules,
                 'subscription_plan' => $tenant->subscription_plan ?? 'trial',
                 'subscription_status' => $tenant->subscription_status ?? 'trial',
+                'effective_subscription_status' => $tenant->effectiveSubscriptionStatus(),
                 'subscription_expires_at' => $tenant->subscription_expires_at,
+                'is_subscription_expired' => $tenant->isSubscriptionExpired(),
+                'plan_limits' => $tenant->plan_limits,
                 'created_at' => $tenant->created_at,
                 'updated_at' => $tenant->updated_at,
             ]

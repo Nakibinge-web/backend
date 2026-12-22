@@ -86,42 +86,68 @@ class SubscriptionExpiryTest extends TestCase
             ->assertStatus(200);
     }
 
-    public function test_expired_subscription_blocks_owner_and_created_users_from_logging_in(): void
+    public function test_expired_subscription_allows_login_locks_modules_and_keeps_system_settings_active(): void
     {
         [$tenant, $owner, $staff] = $this->createTenantWithOwnerAndStaff([
             'subscription_status'     => 'active',
             'subscription_expires_at' => now()->subMinute(),
         ]);
 
-        // Owner login blocked
+        // Owner can log in while expired so they can subscribe from System Settings
         $ownerRes = $this->postJson('/api/login', [
             'login'    => $owner->email,
             'password' => 'Password1!',
         ]);
-        $ownerRes->assertStatus(403)
-            ->assertJsonPath('success', false)
-            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED')
+        $ownerRes->assertStatus(200)
+            ->assertJsonPath('success', true)
             ->assertJsonPath('subscription_expired', true)
-            ->assertJsonPath('is_owner', true)
-            ->assertJsonMissingPath('token');
-        $this->assertStringContainsString('subscribe', strtolower($ownerRes->json('message')));
-        $this->assertNotEmpty($ownerRes->json('renewal_token'));
+            ->assertJsonPath('user.tenant.is_subscription_expired', true)
+            ->assertJsonStructure(['token', 'renewal_token']);
 
-        // User created by that tenant also blocked
+        $ownerToken = $ownerRes->json('token');
+
+        // System Settings & profile endpoints remain active
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/users/me')
+            ->assertStatus(200)
+            ->assertJsonPath('data.tenant.is_subscription_expired', true);
+
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/settings/business')
+            ->assertStatus(200)
+            ->assertJsonPath('data.is_subscription_expired', true);
+
+        // Operational modules remain locked with 403 SUBSCRIPTION_EXPIRED
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/products')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/categories')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+
+        // Created staff user can also log in, access Settings/me/logout, and is locked out of modules
+        app('auth')->forgetGuards();
+        app()->forgetInstance('current_tenant');
         $staffRes = $this->postJson('/api/login', [
             'login'    => $staff->username,
             'password' => 'Password1!',
         ]);
-        $staffRes->assertStatus(403)
-            ->assertJsonPath('success', false)
-            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED')
+        $staffRes->assertStatus(200)
+            ->assertJsonPath('success', true)
             ->assertJsonPath('subscription_expired', true)
-            ->assertJsonPath('is_owner', false)
-            ->assertJsonMissingPath('token');
-        $this->assertStringContainsString('subscribe', strtolower($staffRes->json('message')));
+            ->assertJsonStructure(['token']);
+
+        $staffToken = $staffRes->json('token');
+        $this->withHeader('Authorization', 'Bearer ' . $staffToken)
+            ->postJson('/api/sales', [])
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
     }
 
-    public function test_expired_subscription_blocks_existing_tokens_for_owner_and_all_tenant_users(): void
+    public function test_expired_subscription_locks_existing_tokens_except_settings_profile_and_logout(): void
     {
         [$tenant, $owner, $staff] = $this->createTenantWithOwnerAndStaff();
 
@@ -130,7 +156,7 @@ class SubscriptionExpiryTest extends TestCase
 
         // Works before expiry
         $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
-            ->getJson('/api/users/me')
+            ->getJson('/api/products')
             ->assertStatus(200);
 
         // Subscription period ends (even while status column was 'trial' or 'active')
@@ -139,57 +165,72 @@ class SubscriptionExpiryTest extends TestCase
             'subscription_expires_at' => now()->subSecond(),
         ]);
 
-        // Owner token is now rejected across application routes
+        // System Settings and profile sync remain active so user can renew in-app
         $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
             ->getJson('/api/users/me')
-            ->assertStatus(403)
-            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED')
-            ->assertJsonPath('subscription_expired', true);
+            ->assertStatus(200)
+            ->assertJsonPath('data.tenant.is_subscription_expired', true);
 
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/settings/business')
+            ->assertStatus(200)
+            ->assertJsonPath('data.is_subscription_expired', true);
+
+        // All other operational module routes are locked
         $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
             ->getJson('/api/products')
             ->assertStatus(403)
             ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
 
         $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
-            ->getJson('/api/settings/business')
+            ->getJson('/api/sales')
             ->assertStatus(403)
             ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
 
-        // Created user token is also rejected across application routes
-        $this->withHeader('Authorization', 'Bearer ' . $staffToken)
-            ->getJson('/api/users/me')
-            ->assertStatus(403)
-            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED')
-            ->assertJsonPath('subscription_expired', true);
-
+        // Created user token is also locked out of operational modules, while logout works
+        app('auth')->forgetGuards();
+        app()->forgetInstance('current_tenant');
         $this->withHeader('Authorization', 'Bearer ' . $staffToken)
             ->postJson('/api/sales', [])
             ->assertStatus(403)
             ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
 
-        // Logout remains allowed so expired sessions can sign out cleanly
         $this->withHeader('Authorization', 'Bearer ' . $staffToken)
             ->postJson('/api/logout')
             ->assertStatus(200);
     }
 
-    public function test_explicit_expired_status_blocks_even_without_expiry_timestamp(): void
+    public function test_explicit_expired_status_locks_modules_even_without_expiry_timestamp(): void
     {
         [$tenant, $owner, $staff] = $this->createTenantWithOwnerAndStaff([
             'subscription_status'     => 'expired',
             'subscription_expires_at' => null,
         ]);
 
-        $this->postJson('/api/login', [
+        $ownerLogin = $this->postJson('/api/login', [
             'login'    => $owner->email,
             'password' => 'Password1!',
-        ])->assertStatus(403)->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+        ])->assertStatus(200)
+          ->assertJsonPath('subscription_expired', true);
 
-        $this->postJson('/api/login', [
+        $this->withHeader('Authorization', 'Bearer ' . $ownerLogin->json('token'))
+            ->getJson('/api/products')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+
+        app('auth')->forgetGuards();
+        app()->forgetInstance('current_tenant');
+
+        $staffLogin = $this->postJson('/api/login', [
             'login'    => $staff->email,
             'password' => 'Password1!',
-        ])->assertStatus(403)->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+        ])->assertStatus(200)
+          ->assertJsonPath('subscription_expired', true);
+
+        $this->withHeader('Authorization', 'Bearer ' . $staffLogin->json('token'))
+            ->getJson('/api/products')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
     }
 
     public function test_expiring_one_tenant_does_not_affect_other_active_tenants(): void
@@ -201,18 +242,46 @@ class SubscriptionExpiryTest extends TestCase
             'subscription_expires_at' => now()->addDays(10),
         ]);
 
-        $this->postJson('/api/login', [
+        $expiredLogin = $this->postJson('/api/login', [
             'login'    => $expiredOwner->email,
             'password' => 'Password1!',
-        ])->assertStatus(403)->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+        ])->assertStatus(200)
+          ->assertJsonPath('subscription_expired', true);
+
+        $this->getJson('/api/products', [
+            'Authorization' => 'Bearer ' . $expiredLogin->json('token'),
+        ])->assertStatus(403)
+          ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+
+        app('auth')->forgetGuards();
+        app()->forgetInstance('current_tenant');
+
+        $activeLogin = $this->postJson('/api/login', [
+            'login'    => $activeOwner->email,
+            'password' => 'Password1!',
+        ])->assertStatus(200)
+          ->assertJsonPath('subscription_expired', false)
+          ->assertJsonStructure(['token']);
+
+        app('auth')->forgetGuards();
+        app()->forgetInstance('current_tenant');
+
+        $this->getJson('/api/products', [
+            'Authorization' => 'Bearer ' . $activeLogin->json('token'),
+        ])->assertStatus(200);
+
+        app('auth')->forgetGuards();
+        app()->forgetInstance('current_tenant');
 
         $this->postJson('/api/login', [
             'login'    => $activeStaff->email,
             'password' => 'Password1!',
-        ])->assertStatus(200)->assertJsonStructure(['token']);
+        ])->assertStatus(200)
+          ->assertJsonPath('subscription_expired', false)
+          ->assertJsonStructure(['token']);
     }
 
-    public function test_resubscribing_via_nexumpay_with_renewal_token_restores_access(): void
+    public function test_resubscribing_via_nexumpay_unlocks_modules_for_paid_plan(): void
     {
         config([
             'nexumpay.wallet_address'  => '',
@@ -223,44 +292,76 @@ class SubscriptionExpiryTest extends TestCase
         ]);
 
         [$tenant, $owner, $staff] = $this->createTenantWithOwnerAndStaff([
+            'subscription_plan'       => 'free',
             'subscription_expires_at' => now()->subDay(),
         ]);
 
         $loginRes = $this->postJson('/api/login', [
             'login'    => $owner->email,
             'password' => 'Password1!',
-        ])->assertStatus(403);
+        ])->assertStatus(200)
+          ->assertJsonPath('subscription_expired', true);
 
+        $ownerToken = $loginRes->json('token');
         $renewalToken = $loginRes->json('renewal_token');
         $this->assertNotEmpty($renewalToken);
 
-        $initRes = $this->postJson('/api/nexumpay/initiate', [
-            'phone'          => '0772123456',
-            'plan_id'        => 'starter',
-            'billing_cycle'  => 'monthly',
-            'customer_name'  => $owner->name,
-            'customer_email' => 'different-receipt-email@example.com',
-            'business_name'  => $tenant->name,
-            'renewal_token'  => $renewalToken,
-        ])->assertStatus(200);
+        // Before paying, products & invoices are both locked
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/products')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
+
+        // Owner subscribes to Starter plan via NexumPay
+        $initRes = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->postJson('/api/nexumpay/initiate', [
+                'phone'          => '0772123456',
+                'plan_id'        => 'starter',
+                'billing_cycle'  => 'monthly',
+                'customer_name'  => $owner->name,
+                'customer_email' => 'different-receipt-email@example.com',
+                'business_name'  => $tenant->name,
+                'renewal_token'  => $renewalToken,
+            ])->assertStatus(200);
 
         $ref = $initRes->json('client_ref');
 
         $this->postJson("/api/nexumpay/simulate/{$ref}", ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'SUCCESSFUL')
-            ->assertJsonPath('transaction.tenant_subscription.is_subscription_expired', false);
+            ->assertJsonPath('transaction.tenant_subscription.is_subscription_expired', false)
+            ->assertJsonPath('transaction.tenant_subscription.enabled_modules.products', true)
+            ->assertJsonPath('transaction.tenant_subscription.enabled_modules.invoices', false);
 
-        // Both owner and created user can now log in again
-        $this->postJson('/api/login', [
-            'login'    => $owner->email,
-            'password' => 'Password1!',
-        ])->assertStatus(200)->assertJsonStructure(['token']);
+        // Starter modules (e.g. products) are now unlocked; non-Starter modules (e.g. invoices) stay restricted by plan
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/products')
+            ->assertStatus(200);
 
-        $this->postJson('/api/login', [
-            'login'    => $staff->username,
-            'password' => 'Password1!',
-        ])->assertStatus(200)->assertJsonStructure(['token']);
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/invoices')
+            ->assertStatus(403)
+            ->assertJsonPath('code', 'MODULE_NOT_IN_PLAN');
+
+        // Upgrading to Business unlocks invoices too
+        $initBiz = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->postJson('/api/nexumpay/initiate', [
+                'phone'          => '0772123456',
+                'plan_id'        => 'business',
+                'billing_cycle'  => 'monthly',
+                'customer_name'  => $owner->name,
+                'customer_email' => $owner->email,
+                'business_name'  => $tenant->name,
+            ])->assertStatus(200);
+
+        $this->postJson('/api/nexumpay/simulate/' . $initBiz->json('client_ref'), ['action' => 'SUCCESS'])
+            ->assertStatus(200)
+            ->assertJsonPath('status', 'SUCCESSFUL')
+            ->assertJsonPath('transaction.tenant_subscription.enabled_modules.invoices', true);
+
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson('/api/invoices')
+            ->assertStatus(200);
     }
 
     public function test_automated_report_job_skips_expired_tenant(): void

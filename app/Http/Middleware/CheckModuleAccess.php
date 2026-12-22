@@ -26,7 +26,7 @@ class CheckModuleAccess
             return $next($request);
         }
 
-        $tenant = $user->tenant;
+        $tenant = app()->has('current_tenant') ? app('current_tenant') : $user->tenant;
         if (!$tenant) {
             return $next($request);
         }
