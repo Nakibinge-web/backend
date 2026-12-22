@@ -86,16 +86,23 @@ class AiProviderAndSecurityTest extends TestCase
                 'answer' => 'Mistral analysis answer.',
             ]);
 
-        // 2. Non-owner cannot switch AI provider
-        $denied = $this->actingAs($cashier)->putJson('/api/ai/provider', ['provider' => 'gemini']);
-        $denied->assertStatus(403);
+        // 2. Normal owner (without developer role) and cashier cannot switch AI provider
+        $this->actingAs($cashier)->putJson('/api/ai/provider', ['provider' => 'gemini'])->assertStatus(403);
+        $this->actingAs($owner)->putJson('/api/ai/provider', ['provider' => 'gemini'])->assertStatus(403);
 
-        // 3. Owner switches active provider to Gemini without rebuilding code
-        $switchRes = $this->actingAs($owner)->putJson('/api/ai/provider', ['provider' => 'gemini']);
+        // 3. Owner with developer role switches active provider to Gemini without rebuilding code
+        $developerRole = Role::firstOrCreate(
+            ['name' => 'developer', 'tenant_id' => null],
+            ['description' => 'Developer', 'is_default' => true]
+        );
+        $owner->roles()->syncWithoutDetaching([$developerRole->id]);
+        $devOwner = $owner->fresh('roles');
+
+        $switchRes = $this->actingAs($devOwner)->putJson('/api/ai/provider', ['provider' => 'gemini']);
         $switchRes->assertStatus(200)
             ->assertJsonPath('data.active_provider', 'gemini');
 
-        $res2 = $this->actingAs($owner)->postJson('/api/ai/chat', [
+        $res2 = $this->actingAs($devOwner)->postJson('/api/ai/chat', [
             'question' => 'Which products need restocking?',
         ]);
         $res2->assertStatus(200)
@@ -107,7 +114,7 @@ class AiProviderAndSecurityTest extends TestCase
             ]);
 
         // 4. Status endpoint never exposes raw secret keys
-        $statusJson = $this->actingAs($owner)->getJson('/api/ai/status')->assertStatus(200)->getContent();
+        $statusJson = $this->actingAs($devOwner)->getJson('/api/ai/status')->assertStatus(200)->getContent();
         $this->assertStringNotContainsString('mistral-test-secret-123456', $statusJson);
         $this->assertStringNotContainsString('AIzaSyTestGeminiSecretKey1234567890', $statusJson);
     }

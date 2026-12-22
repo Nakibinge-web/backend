@@ -58,15 +58,15 @@ class AiController extends Controller
     /**
      * PUT /api/ai/provider
      * Switch active provider between 'mistral', 'gemini', or 'auto' (.env default) for the tenant.
-     * Restricted to Owner / Admin users.
+     * Restricted to business owners who also hold the developer role.
      */
     public function updateProvider(Request $request): JsonResponse
     {
         $user = Auth::user();
-        if (!$user || (!$user->hasRole('owner') && !$user->hasRole('admin'))) {
+        if (!$user || !$user->hasRole('owner') || !$user->hasRole('developer')) {
             return response()->json([
                 'success' => false,
-                'message' => 'Only business owners or administrators can switch AI providers.',
+                'message' => 'Only business owners with developer privileges can switch AI providers.',
             ], 403);
         }
 
