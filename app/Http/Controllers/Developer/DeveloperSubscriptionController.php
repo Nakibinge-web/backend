@@ -40,9 +40,10 @@ class DeveloperSubscriptionController extends Controller
             ->orderByDesc('expires_at')
             ->orderByDesc('id');
 
-        // Filter: Plan Name
+        // Filter: Exact canonical plan name (prevents "Business" from matching "Business Plus")
         if (!empty($validated['plan'])) {
-            $query->where('plan_name', 'like', "%{$validated['plan']}%");
+            $canonical = SubscriptionService::normalizeToCorePlan($validated['plan']);
+            $query->whereRaw('LOWER(plan_name) = ?', [strtolower($canonical)]);
         }
 
         // Filter: Subscription Status
@@ -280,8 +281,13 @@ class DeveloperSubscriptionController extends Controller
     protected function serializeSubscription(TenantSubscription $sub): array
     {
         $arr = $sub->toArray();
+        $arr['plan_name'] = SubscriptionService::normalizeToCorePlan($sub->plan_name);
         $arr['effective_status'] = $sub->effectiveStatus();
-        $arr['remaining_days'] = $sub->daysRemaining();
+        $days = $sub->daysRemaining();
+        if ($days === null && $sub->tenant) {
+            $days = $sub->tenant->remainingSubscriptionDays();
+        }
+        $arr['remaining_days'] = max(0, (int) ($days ?? 0));
         return $arr;
     }
 }

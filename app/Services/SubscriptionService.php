@@ -107,6 +107,8 @@ class SubscriptionService
         ],
     ];
 
+    public const CORE_PLANS = ['Free', 'Starter', 'Business', 'Business Plus'];
+
     public const ALWAYS_ENABLED_MODULES = [
         'overview',
         'users',
@@ -140,6 +142,26 @@ class SubscriptionService
         }
 
         return ucfirst($clean);
+    }
+
+    /**
+     * Resolve any raw plan string (including null/empty/legacy names) into one of the
+     * 4 canonical platform plans: Free, Starter, Business, or Business Plus.
+     */
+    public static function normalizeToCorePlan(?string $rawPlan): string
+    {
+        $resolved = self::resolvePlanKey($rawPlan);
+        if (!$resolved) {
+            return 'Free';
+        }
+
+        return match ($resolved) {
+            'Free', 'Trial'                   => 'Free',
+            'Starter'                         => 'Starter',
+            'Business', 'Professional'        => 'Business',
+            'Business Plus', 'Enterprise'     => 'Business Plus',
+            default                           => 'Free',
+        };
     }
 
     public static function slugForPlan(?string $planKey): ?string
@@ -424,6 +446,10 @@ class SubscriptionService
      */
     public function changePlan(Tenant $tenant, string $newPlanName, array $options = [], ?string $reason = null, ?User $actor = null): TenantSubscription
     {
+        if (strcasecmp($newPlanName, 'Trial') === 0) {
+            $newPlanName = 'Free';
+        }
+
         if (!isset(self::PLANS[$newPlanName])) {
             throw new InvalidArgumentException("Invalid plan name: {$newPlanName}. Available: " . implode(', ', array_keys(self::PLANS)));
         }
@@ -435,14 +461,12 @@ class SubscriptionService
             $oldPlan = $sub->plan_name;
             $oldStatus = $sub->status;
 
-            $status = $options['status'] ?? (in_array($newPlanName, ['Free', 'Trial'], true) ? 'trialing' : 'active');
+            $status = $options['status'] ?? ($newPlanName === 'Free' ? 'trialing' : 'active');
             $billingCycle = $options['billing_cycle'] ?? $sub->billing_cycle;
             $isComplimentary = $options['is_complimentary'] ?? false;
             $expiresAt = $newPlanName === 'Free'
                 ? now()->addDays(Tenant::MONTHLY_DAYS)
-                : ($newPlanName === 'Trial'
-                    ? now()->addDays(14)
-                    : ($billingCycle === 'yearly' ? now()->addDays(Tenant::ANNUAL_DAYS) : now()->addDays(Tenant::MONTHLY_DAYS)));
+                : ($billingCycle === 'yearly' ? now()->addDays(Tenant::ANNUAL_DAYS) : now()->addDays(Tenant::MONTHLY_DAYS));
 
             $sub->update([
                 'plan_name'        => $newPlanName,
@@ -509,29 +533,20 @@ class SubscriptionService
             return null;
         }
 
-        $planName = self::resolvePlanKey($tenant->subscription_plan);
-        $rawStatus = strtolower(trim((string) $tenant->subscription_status));
         $existing = TenantSubscription::where('tenant_id', $tenant->id)->first();
+        $resolvedPlan = self::normalizeToCorePlan($tenant->subscription_plan ?: $existing?->plan_name);
+        $planDef = self::PLANS[$resolvedPlan] ?? self::PLANS['Free'];
 
-        $hasTenantSub = $planName !== null
-            || $tenant->subscription_expires_at !== null
-            || in_array($rawStatus, ['active', 'trial', 'trialing', 'expired', 'past_due'], true);
+        $targetExpiresAt = $tenant->subscription_expires_at
+            ?? $existing?->expires_at
+            ?? $tenant->effectiveSubscriptionExpiresAt()
+            ?? now()->addDays(Tenant::MONTHLY_DAYS);
 
-        if (!$hasTenantSub && !$existing) {
-            return null;
-        }
-
-        $resolvedPlan = $planName ?: ($existing?->plan_name ?? 'Trial');
-        $planDef = self::PLANS[$resolvedPlan] ?? [
-            'max_users'    => $existing?->max_users ?? 5,
-            'max_products' => $existing?->max_products ?? 500,
-            'price'        => $existing?->price ?? 0.00,
-            'currency'     => $existing?->currency ?? 'UGX',
-        ];
-
-        $normalizedStatus = self::normalizeStatus($tenant->subscription_status, $tenant->subscription_expires_at);
-        if ($normalizedStatus === 'inactive' && $tenant->subscription_expires_at !== null) {
-            $normalizedStatus = $tenant->subscription_expires_at->isPast() ? 'expired' : 'active';
+        $normalizedStatus = self::normalizeStatus($tenant->subscription_status, $targetExpiresAt);
+        if ($normalizedStatus === 'inactive') {
+            $normalizedStatus = $targetExpiresAt->isPast()
+                ? 'expired'
+                : ($resolvedPlan === 'Free' ? 'trialing' : 'active');
         }
 
         $cycle = strtolower(trim((string) ($billingCycle ?: $this->inferBillingCycleFromPayments($tenant) ?: ($existing?->billing_cycle ?? 'monthly'))));
@@ -541,8 +556,6 @@ class SubscriptionService
 
         $paidAmount = $this->inferAmountFromPayments($tenant);
         $price = $paidAmount !== null ? $paidAmount : (float) ($planDef['price'] ?? 0);
-
-        $targetExpiresAt = $tenant->subscription_expires_at;
 
         if ($existing) {
             $existingExpiresTs = $existing->expires_at?->getTimestamp();
@@ -616,7 +629,8 @@ class SubscriptionService
     }
 
     /**
-     * Backfill or synchronize any tenants with package subscriptions missing or stale in tenant_subscriptions.
+     * Backfill or synchronize ALL tenants so every tenant is attached to one of the
+     * 4 platform plans (Free, Starter, Business, Business Plus) with an expiry date.
      */
     public function syncMissingFromTenants(): void
     {
@@ -624,27 +638,41 @@ class SubscriptionService
             return;
         }
 
-        $tenants = Tenant::query()
-            ->where(function ($q) {
-                $q->where(function ($sq) {
-                    $sq->whereNotNull('subscription_plan')->where('subscription_plan', '!=', '');
-                })
-                ->orWhereNotNull('subscription_expires_at')
-                ->orWhereIn(DB::raw('LOWER(COALESCE(subscription_status, ""))'), ['active', 'trial', 'trialing', 'expired', 'past_due']);
-            })
-            ->with('subscription')
-            ->get();
+        $tenants = Tenant::query()->with('subscription')->get();
 
         foreach ($tenants as $tenant) {
             $sub = $tenant->subscription;
-            $expectedPlan = self::resolvePlanKey($tenant->subscription_plan);
+            $expectedPlan = self::normalizeToCorePlan($tenant->subscription_plan ?: $sub?->plan_name);
+            $expectedSlug = self::slugForPlan($expectedPlan) ?? 'free';
+            $effectiveExpiry = $tenant->subscription_expires_at
+                ?? $sub?->expires_at
+                ?? $tenant->effectiveSubscriptionExpiresAt()
+                ?? now()->addDays(Tenant::MONTHLY_DAYS);
+
+            $tenantUpdates = [];
+            if (empty($tenant->subscription_plan) || strcasecmp((string) $tenant->subscription_plan, 'trial') === 0) {
+                $tenantUpdates['subscription_plan'] = $expectedSlug;
+            }
+            if (empty($tenant->subscription_status) || strtolower((string) $tenant->subscription_status) === 'inactive') {
+                $tenantUpdates['subscription_status'] = $effectiveExpiry->isPast()
+                    ? 'expired'
+                    : ($expectedSlug === 'free' ? 'trial' : 'active');
+            }
+            if ($tenant->subscription_expires_at === null) {
+                $tenantUpdates['subscription_expires_at'] = $effectiveExpiry;
+            }
+            if (!empty($tenantUpdates)) {
+                $tenant->update($tenantUpdates);
+                $tenant->refresh();
+            }
+
             $expectedStatus = self::normalizeStatus($tenant->subscription_status, $tenant->subscription_expires_at);
             $tenantExpTs = $tenant->subscription_expires_at?->getTimestamp();
             $subExpTs = $sub?->expires_at?->getTimestamp();
 
             if (
                 !$sub
-                || ($expectedPlan !== null && strcasecmp((string) $sub->plan_name, $expectedPlan) !== 0)
+                || strcasecmp((string) $sub->plan_name, $expectedPlan) !== 0
                 || $sub->status !== $expectedStatus
                 || ($tenantExpTs !== null && $tenantExpTs !== $subExpTs)
             ) {

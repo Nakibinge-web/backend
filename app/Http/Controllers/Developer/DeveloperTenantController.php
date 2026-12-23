@@ -53,14 +53,26 @@ class DeveloperTenantController extends Controller
             $query->where('status', $validated['status']);
         }
 
-        // Filter: Plan Name across both tenant_subscriptions and tenants.subscription_plan
+        // Filter: Exact canonical plan across the 4 platform plans (Free, Starter, Business, Business Plus)
         if (!empty($validated['plan'])) {
-            $plan = $validated['plan'];
-            $query->where(function ($pq) use ($plan) {
-                $pq->where('subscription_plan', 'like', "%{$plan}%")
-                   ->orWhereHas('subscription', function ($q) use ($plan) {
-                       $q->where('plan_name', 'like', "%{$plan}%");
+            $canonical = SubscriptionService::normalizeToCorePlan($validated['plan']);
+            $planAliases = match ($canonical) {
+                'Free'          => ['free', 'trial', 'free trial', 'free_trial'],
+                'Starter'       => ['starter', 'starter plan'],
+                'Business'      => ['business', 'business plan', 'professional'],
+                'Business Plus' => ['business_plus', 'business plus', 'business plus (b+)', 'b+', 'enterprise'],
+                default         => ['free'],
+            };
+
+            $query->where(function ($pq) use ($canonical, $planAliases) {
+                $pq->whereIn(DB::raw('LOWER(COALESCE(subscription_plan, ""))'), $planAliases)
+                   ->orWhereHas('subscription', function ($q) use ($canonical, $planAliases) {
+                       $q->whereIn(DB::raw('LOWER(plan_name)'), array_merge([strtolower($canonical)], $planAliases));
                    });
+                if ($canonical === 'Free') {
+                    $pq->orWhereNull('subscription_plan')
+                       ->orWhere('subscription_plan', '');
+                }
             });
         }
 
@@ -208,24 +220,36 @@ class DeveloperTenantController extends Controller
     }
 
     /**
-     * Attach normalized plan name, status, expiry, and remaining days for developer views.
+     * Attach normalized plan name (always one of Free, Starter, Business, Business Plus),
+     * status, expiry, and remaining days (never null) for developer views.
      */
     protected function enrichTenantSubscriptionFields(Tenant $tenant, array $payload): array
     {
         $sub = $tenant->subscription;
-        $planName = $sub?->plan_name ?? SubscriptionService::resolvePlanKey($tenant->subscription_plan);
-        $expiresAt = $sub?->expires_at ?? $tenant->subscription_expires_at;
+        $planName = SubscriptionService::normalizeToCorePlan($sub?->plan_name ?? $tenant->subscription_plan);
+        $planSlug = SubscriptionService::slugForPlan($planName) ?? 'free';
+        $expiresAt = $sub?->expires_at ?? $tenant->effectiveSubscriptionExpiresAt();
         $rawStatus = $sub?->effectiveStatus() ?? SubscriptionService::normalizeStatus($tenant->subscription_status, $expiresAt);
 
-        $remainingDays = null;
-        if ($sub) {
-            $remainingDays = $sub->daysRemaining();
-        } elseif ($expiresAt !== null || $planName !== null || in_array($rawStatus, ['active', 'trialing', 'expired'], true)) {
-            $remainingDays = $tenant->remainingSubscriptionDays();
+        if ($rawStatus === 'inactive' && $expiresAt !== null) {
+            $rawStatus = $expiresAt->isPast()
+                ? 'expired'
+                : ($planName === 'Free' ? 'trialing' : 'active');
+        }
+
+        if ($sub && $sub->expires_at !== null) {
+            $remainingDays = max(0, (int) $sub->daysRemaining());
+        } elseif ($expiresAt !== null) {
+            $seconds = $expiresAt->getTimestamp() - now()->getTimestamp();
+            $remainingDays = ($seconds <= 0 || in_array($rawStatus, ['expired', 'canceled', 'cancelled'], true))
+                ? 0
+                : (int) ceil($seconds / 86400);
+        } else {
+            $remainingDays = max(0, $tenant->remainingSubscriptionDays());
         }
 
         $payload['plan_name'] = $planName;
-        $payload['subscription_plan'] = $tenant->subscription_plan ?? ($planName ? strtolower($planName) : null);
+        $payload['subscription_plan'] = $planSlug;
         $payload['subscription_status'] = $rawStatus;
         $payload['subscription_expires_at'] = $expiresAt?->toIso8601String();
         $payload['remaining_days'] = $remainingDays;
