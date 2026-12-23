@@ -53,7 +53,7 @@ class SettingsController extends Controller
                 'subscription_plan' => \App\Services\SubscriptionService::slugForPlan($tenant->subscription_plan) ?? 'free',
                 'subscription_status' => $tenant->subscription_status ?? 'trial',
                 'effective_subscription_status' => $tenant->effectiveSubscriptionStatus(),
-                'subscription_expires_at' => $tenant->subscription_expires_at,
+                'subscription_expires_at' => $tenant->effectiveSubscriptionExpiresAt(),
                 'remaining_subscription_days' => $tenant->remainingSubscriptionDays(),
                 'is_subscription_expired' => $tenant->isSubscriptionExpired(),
                 'plan_limits' => $tenant->plan_limits,

@@ -118,13 +118,38 @@ class Tenant extends Model
             : self::MONTHLY_DAYS;
     }
 
+    public function effectiveSubscriptionExpiresAt(): ?Carbon
+    {
+        if ($this->subscription_expires_at !== null) {
+            return $this->subscription_expires_at;
+        }
+
+        $status = strtolower((string) $this->subscription_status);
+        if (in_array($status, ['expired', 'cancelled', 'canceled', 'suspended', 'past_due'], true)) {
+            return null;
+        }
+
+        $planSlug = \App\Services\SubscriptionService::slugForPlan($this->subscription_plan);
+        if ($planSlug === null || $planSlug === 'free' || in_array($status, ['trial', 'trialing'], true)) {
+            $base = $this->created_at ? Carbon::parse($this->created_at) : now();
+            return $base->copy()->addDays(self::MONTHLY_DAYS);
+        }
+
+        return null;
+    }
+
     public function remainingSubscriptionDays(): int
     {
-        if ($this->isSubscriptionExpired() || $this->subscription_expires_at === null) {
+        if ($this->isSubscriptionExpired()) {
             return 0;
         }
 
-        $secondsRemaining = $this->subscription_expires_at->getTimestamp() - now()->getTimestamp();
+        $expiresAt = $this->effectiveSubscriptionExpiresAt();
+        if ($expiresAt === null) {
+            return 0;
+        }
+
+        $secondsRemaining = $expiresAt->getTimestamp() - now()->getTimestamp();
         if ($secondsRemaining <= 0) {
             return 0;
         }
