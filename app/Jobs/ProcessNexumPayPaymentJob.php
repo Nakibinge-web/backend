@@ -50,8 +50,8 @@ class ProcessNexumPayPaymentJob implements ShouldQueue
         $this->network        = (string) ($payload['network'] ?? 'MTN');
         $this->amountUgx      = (float) ($payload['amount'] ?? 0);
         $this->narration      = (string) ($payload['narration'] ?? 'Catalog Plus Subscription');
-        $this->planId         = (string) ($payload['plan_id'] ?? 'starter');
-        $this->planName       = (string) ($payload['plan_name'] ?? 'Starter Plan');
+        $this->planId         = (string) ($payload['plan_id'] ?? 'business');
+        $this->planName       = (string) ($payload['plan_name'] ?? 'Business Plan');
         $this->billingCycle   = (string) ($payload['billing_cycle'] ?? 'monthly');
         $this->customerName   = (string) ($payload['customer_name'] ?? '');
         $this->customerEmail  = (string) ($payload['customer_email'] ?? '');
@@ -259,7 +259,7 @@ class ProcessNexumPayPaymentJob implements ShouldQueue
     {
         $tenantId      = $transaction?->tenant_id ?? $this->tenantId;
         $customerEmail = $transaction?->customer_email ?? $this->customerEmail;
-        $planId        = strtolower(trim((string) ($transaction?->plan_id ?? $this->planId ?: 'starter')));
+        $planId        = strtolower(trim((string) ($transaction?->plan_id ?? $this->planId ?: 'business')));
         $billingCycle  = $transaction?->billing_cycle ?? $this->billingCycle ?: 'monthly';
         $txKey         = $transaction?->reference_id ?? ($this->referenceId ?: $this->clientRef);
 

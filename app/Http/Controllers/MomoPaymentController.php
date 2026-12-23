@@ -26,12 +26,12 @@ class MomoPaymentController extends Controller
      * Plan specifications and pricing
      */
     protected array $planCatalog = [
-        'starter' => [
-            'id'           => 'starter',
-            'name'         => 'Starter',
+        'business' => [
+            'id'           => 'business',
+            'name'         => 'Business',
             'tagline'      => 'Essential retail tools for getting organized with core operations.',
-            'monthlyPrice' => 10000,
-            'annualPrice'  => 100000,
+            'monthlyPrice' => 30000,
+            'annualPrice'  => 300000,
             'currency'     => 'UGX',
             'features'     => [
                 'Up to 200 products',
@@ -44,33 +44,33 @@ class MomoPaymentController extends Controller
                 'Reports',
             ],
         ],
-        'business' => [
-            'id'           => 'business',
-            'name'         => 'Business',
+        'business_plus' => [
+            'id'           => 'business_plus',
+            'name'         => 'Business Plus',
             'tagline'      => 'For growing stores managing customers, suppliers, and official documents.',
-            'monthlyPrice' => 180000,
-            'annualPrice'  => 1500000,
+            'monthlyPrice' => 50000,
+            'annualPrice'  => 500000,
             'currency'     => 'UGX',
             'features'     => [
                 'Up to 1,000 products',
                 'Up to 10 staff users',
-                'All features in Starter',
+                'All features in Business',
                 'Customers management',
                 'Suppliers management',
                 'Documents (Invoices and Quotations)',
             ],
         ],
-        'business_plus' => [
-            'id'           => 'business_plus',
-            'name'         => 'Business Plus (B+)',
+        'business_max' => [
+            'id'           => 'business_max',
+            'name'         => 'Business Max',
             'tagline'      => 'Unrestricted products, users, and AI-powered business intelligence.',
-            'monthlyPrice' => 250000,
-            'annualPrice'  => 2400000,
+            'monthlyPrice' => 100000,
+            'annualPrice'  => 1000000,
             'currency'     => 'UGX',
             'features'     => [
                 'Unlimited products',
                 'Unlimited users',
-                'All features in Business',
+                'All features in Business Plus',
                 'AI Assistant',
             ],
         ],
@@ -110,14 +110,17 @@ class MomoPaymentController extends Controller
     {
         $request->validate([
             'phone'          => 'required|string|min:9|max:20',
-            'plan_id'        => 'required|string|in:starter,business,business_plus',
+            'plan_id'        => 'required|string|in:starter,business,business_plus,business_max',
             'billing_cycle'  => 'required|string|in:monthly,annual',
             'customer_name'  => 'required|string|max:255',
             'customer_email' => 'required|email|max:255',
             'business_name'  => 'nullable|string|max:255',
         ]);
 
-        $planKey = $request->plan_id;
+        $planKey = strtolower($request->plan_id);
+        if ($planKey === 'starter') {
+            $planKey = 'business';
+        }
         $plan = $this->planCatalog[$planKey] ?? null;
 
         if (!$plan) {

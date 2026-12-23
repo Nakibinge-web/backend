@@ -53,14 +53,14 @@ class DeveloperTenantController extends Controller
             $query->where('status', $validated['status']);
         }
 
-        // Filter: Exact canonical plan across the 4 platform plans (Free, Starter, Business, Business Plus)
+        // Filter: Exact canonical plan across the 4 platform plans (Free, Business, Business Plus, Business Max)
         if (!empty($validated['plan'])) {
             $canonical = SubscriptionService::normalizeToCorePlan($validated['plan']);
             $planAliases = match ($canonical) {
                 'Free'          => ['free', 'trial', 'free trial', 'free_trial'],
-                'Starter'       => ['starter', 'starter plan'],
-                'Business'      => ['business', 'business plan', 'professional'],
-                'Business Plus' => ['business_plus', 'business plus', 'business plus (b+)', 'b+', 'enterprise'],
+                'Business'      => ['business', 'business plan', 'starter', 'starter plan'],
+                'Business Plus' => ['business_plus', 'business plus', 'business plus plan', 'business plus (b+)', 'b+', 'business+', 'professional'],
+                'Business Max'  => ['business_max', 'business max', 'business max plan', 'bmax', 'enterprise'],
                 default         => ['free'],
             };
 
@@ -220,7 +220,7 @@ class DeveloperTenantController extends Controller
     }
 
     /**
-     * Attach normalized plan name (always one of Free, Starter, Business, Business Plus),
+     * Attach normalized plan name (always one of Free, Business, Business Plus, Business Max),
      * status, expiry, and remaining days (never null) for developer views.
      */
     protected function enrichTenantSubscriptionFields(Tenant $tenant, array $payload): array

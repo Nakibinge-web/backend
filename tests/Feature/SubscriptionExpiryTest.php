@@ -25,7 +25,7 @@ class SubscriptionExpiryTest extends TestCase
         $tenant = Tenant::create(array_merge([
             'name'                    => 'Shop ' . uniqid(),
             'email'                   => 'shop_' . uniqid() . '@example.com',
-            'subscription_plan'       => 'starter',
+            'subscription_plan'       => 'business',
             'subscription_status'     => 'active',
             'subscription_expires_at' => now()->addDays(15),
         ], $tenantOverrides));
@@ -312,17 +312,18 @@ class SubscriptionExpiryTest extends TestCase
             ->assertStatus(403)
             ->assertJsonPath('code', 'SUBSCRIPTION_EXPIRED');
 
-        // Owner subscribes to Starter plan via NexumPay
+        // Owner subscribes to Business plan (formerly Starter) via NexumPay
         $initRes = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
             ->postJson('/api/nexumpay/initiate', [
                 'phone'          => '0772123456',
-                'plan_id'        => 'starter',
+                'plan_id'        => 'business',
                 'billing_cycle'  => 'monthly',
                 'customer_name'  => $owner->name,
                 'customer_email' => 'different-receipt-email@example.com',
                 'business_name'  => $tenant->name,
                 'renewal_token'  => $renewalToken,
-            ])->assertStatus(200);
+            ])->assertStatus(200)
+              ->assertJsonPath('amount', 30000);
 
         $ref = $initRes->json('client_ref');
 
@@ -333,7 +334,7 @@ class SubscriptionExpiryTest extends TestCase
             ->assertJsonPath('transaction.tenant_subscription.enabled_modules.products', true)
             ->assertJsonPath('transaction.tenant_subscription.enabled_modules.invoices', false);
 
-        // Starter modules (e.g. products) are now unlocked; non-Starter modules (e.g. invoices) stay restricted by plan
+        // Business modules (e.g. products) are now unlocked; Business Plus modules (e.g. invoices) stay restricted by plan
         $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
             ->getJson('/api/products')
             ->assertStatus(200);
@@ -343,18 +344,19 @@ class SubscriptionExpiryTest extends TestCase
             ->assertStatus(403)
             ->assertJsonPath('code', 'MODULE_NOT_IN_PLAN');
 
-        // Upgrading to Business unlocks invoices too
-        $initBiz = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+        // Upgrading to Business Plus unlocks invoices too
+        $initBizPlus = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
             ->postJson('/api/nexumpay/initiate', [
                 'phone'          => '0772123456',
-                'plan_id'        => 'business',
+                'plan_id'        => 'business_plus',
                 'billing_cycle'  => 'monthly',
                 'customer_name'  => $owner->name,
                 'customer_email' => $owner->email,
                 'business_name'  => $tenant->name,
-            ])->assertStatus(200);
+            ])->assertStatus(200)
+              ->assertJsonPath('amount', 50000);
 
-        $this->postJson('/api/nexumpay/simulate/' . $initBiz->json('client_ref'), ['action' => 'SUCCESS'])
+        $this->postJson('/api/nexumpay/simulate/' . $initBizPlus->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'SUCCESSFUL')
             ->assertJsonPath('transaction.tenant_subscription.enabled_modules.invoices', true);
@@ -398,7 +400,7 @@ class SubscriptionExpiryTest extends TestCase
         $initialExpiry = now()->addDays(20);
 
         [$tenant, $owner] = $this->createTenantWithOwnerAndStaff([
-            'subscription_plan'       => 'starter',
+            'subscription_plan'       => 'business',
             'subscription_status'     => 'active',
             'subscription_expires_at' => $initialExpiry,
         ]);
@@ -410,7 +412,7 @@ class SubscriptionExpiryTest extends TestCase
         $initRes = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
             ->postJson('/api/nexumpay/initiate', [
                 'phone'          => '0772123456',
-                'plan_id'        => 'starter',
+                'plan_id'        => 'business',
                 'billing_cycle'  => 'monthly',
                 'customer_name'  => $owner->name,
                 'customer_email' => $tenant->email,
@@ -422,7 +424,7 @@ class SubscriptionExpiryTest extends TestCase
         $simRes = $this->postJson("/api/nexumpay/simulate/{$ref}", ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'SUCCESSFUL')
-            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'starter')
+            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 50);
 
         $tenant->refresh();
@@ -459,30 +461,31 @@ class SubscriptionExpiryTest extends TestCase
 
         // Same active package + annual adds 365 days on top of 20 remaining days = 385 days
         $initialExpiry = now()->addDays(20);
-        [$starterTenant, $starterOwner] = $this->createTenantWithOwnerAndStaff([
-            'subscription_plan'       => 'starter',
+        [$bizTenant, $bizOwner] = $this->createTenantWithOwnerAndStaff([
+            'subscription_plan'       => 'business',
             'subscription_status'     => 'active',
             'subscription_expires_at' => $initialExpiry,
         ]);
 
-        $starterToken = $starterOwner->createToken('owner-session')->plainTextToken;
-        $annualInit = $this->withHeader('Authorization', 'Bearer ' . $starterToken)
+        $bizToken = $bizOwner->createToken('owner-session')->plainTextToken;
+        $annualInit = $this->withHeader('Authorization', 'Bearer ' . $bizToken)
             ->postJson('/api/nexumpay/initiate', [
                 'phone'          => '0772123456',
-                'plan_id'        => 'starter',
+                'plan_id'        => 'business',
                 'billing_cycle'  => 'annual',
-                'customer_name'  => $starterOwner->name,
-                'customer_email' => $starterTenant->email,
-                'business_name'  => $starterTenant->name,
-            ])->assertStatus(200);
+                'customer_name'  => $bizOwner->name,
+                'customer_email' => $bizTenant->email,
+                'business_name'  => $bizTenant->name,
+            ])->assertStatus(200)
+              ->assertJsonPath('amount', 300000);
 
         $this->postJson('/api/nexumpay/simulate/' . $annualInit->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 385);
 
-        // Switching from starter (20d left) to business monthly starts fresh 30-day cycle
+        // Switching from business (20d left) to business_plus monthly starts fresh 30-day cycle
         [$switchTenant, $switchOwner] = $this->createTenantWithOwnerAndStaff([
-            'subscription_plan'       => 'starter',
+            'subscription_plan'       => 'business',
             'subscription_status'     => 'active',
             'subscription_expires_at' => now()->addDays(20),
         ]);
@@ -491,16 +494,17 @@ class SubscriptionExpiryTest extends TestCase
         $switchInit = $this->withHeader('Authorization', 'Bearer ' . $switchToken)
             ->postJson('/api/nexumpay/initiate', [
                 'phone'          => '0772123456',
-                'plan_id'        => 'business',
+                'plan_id'        => 'business_plus',
                 'billing_cycle'  => 'monthly',
                 'customer_name'  => $switchOwner->name,
                 'customer_email' => $switchTenant->email,
                 'business_name'  => $switchTenant->name,
-            ])->assertStatus(200);
+            ])->assertStatus(200)
+              ->assertJsonPath('amount', 50000);
 
         $this->postJson('/api/nexumpay/simulate/' . $switchInit->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
-            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business')
+            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_plus')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 30);
     }
 
@@ -508,7 +512,7 @@ class SubscriptionExpiryTest extends TestCase
     {
         $initialExpiry = now()->addDays(20);
         [$tenant, $owner] = $this->createTenantWithOwnerAndStaff([
-            'subscription_plan'       => 'starter',
+            'subscription_plan'       => 'business',
             'subscription_status'     => 'active',
             'subscription_expires_at' => $initialExpiry,
         ]);
@@ -522,10 +526,10 @@ class SubscriptionExpiryTest extends TestCase
             'customer_name'  => $owner->name,
             'customer_email' => $tenant->email,
             'customer_phone' => '256772123456',
-            'plan_id'        => 'starter',
-            'plan_name'      => 'Starter Plan',
+            'plan_id'        => 'business',
+            'plan_name'      => 'Business Plan',
             'billing_cycle'  => 'monthly',
-            'amount'         => 1000,
+            'amount'         => 30000,
             'currency'       => 'UGX',
             'status'         => 'PENDING',
         ]);

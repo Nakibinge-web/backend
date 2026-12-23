@@ -73,7 +73,7 @@ class PackageEntitlementsTest extends TestCase
         $this->assertGreaterThanOrEqual(29, $tenant->remainingSubscriptionDays());
     }
 
-    public function test_product_quotas_enforce_exact_messages_and_business_plus_is_unlimited(): void
+    public function test_product_quotas_enforce_exact_messages_and_business_max_is_unlimited(): void
     {
         // Free: 500 products max
         [$freeTenant, $freeOwner] = $this->createTenantWithUser('owner', ['subscription_plan' => 'free']);
@@ -91,60 +91,60 @@ class PackageEntitlementsTest extends TestCase
             SubscriptionService::productQuotaViolation($freeTenant, 1, $freeOwner)
         );
 
-        // Starter: 200 products max
-        [$starterTenant, $starterOwner] = $this->createTenantWithUser('owner', [
-            'subscription_plan'   => 'starter',
+        // Business (formerly Starter): 200 products max
+        [$bizTenant, $bizOwner] = $this->createTenantWithUser('owner', [
+            'subscription_plan'   => 'business',
             'subscription_status' => 'active',
         ]);
         for ($i = 0; $i < 200; $i++) {
             Product::create([
-                'tenant_id' => $starterTenant->id,
-                'name'      => "Starter Item {$i}",
-                'sku'       => "ST-{$i}",
+                'tenant_id' => $bizTenant->id,
+                'name'      => "Business Item {$i}",
+                'sku'       => "BZ-{$i}",
                 'stock'     => 5,
                 'price'     => 1000,
             ]);
         }
         $this->assertSame(
-            'Starter package only accepts 200 products, upgrade to add more products',
-            SubscriptionService::productQuotaViolation($starterTenant, 1, $starterOwner)
+            'Business package only accepts 200 products, upgrade to add more products',
+            SubscriptionService::productQuotaViolation($bizTenant, 1, $bizOwner)
         );
 
-        // Business: 1000 products max
-        [$bizTenant, $bizOwner] = $this->createTenantWithUser('owner', [
-            'subscription_plan'   => 'business',
-            'subscription_status' => 'active',
-        ]);
-        $this->assertSame(
-            'Business package only accepts 1000 products, upgrade to add more products',
-            SubscriptionService::productQuotaViolation($bizTenant, 1001, $bizOwner)
-        );
-
-        // Business Plus: unlimited
+        // Business Plus (formerly Business): 1000 products max
         [$plusTenant, $plusOwner] = $this->createTenantWithUser('owner', [
             'subscription_plan'   => 'business_plus',
             'subscription_status' => 'active',
         ]);
-        $this->assertNull(SubscriptionService::productQuotaViolation($plusTenant, 5000, $plusOwner));
-        $this->assertNull(SubscriptionService::userQuotaViolation($plusTenant, 50, $plusOwner));
+        $this->assertSame(
+            'Business Plus package only accepts 1000 products, upgrade to add more products',
+            SubscriptionService::productQuotaViolation($plusTenant, 1001, $plusOwner)
+        );
+
+        // Business Max (formerly Business Plus): unlimited
+        [$maxTenant, $maxOwner] = $this->createTenantWithUser('owner', [
+            'subscription_plan'   => 'business_max',
+            'subscription_status' => 'active',
+        ]);
+        $this->assertNull(SubscriptionService::productQuotaViolation($maxTenant, 5000, $maxOwner));
+        $this->assertNull(SubscriptionService::userQuotaViolation($maxTenant, 50, $maxOwner));
     }
 
-    public function test_starter_limits_10_users_and_blocks_excluded_modules(): void
+    public function test_business_limits_10_users_and_blocks_excluded_modules(): void
     {
         [$tenant, $owner] = $this->createTenantWithUser('owner', [
-            'subscription_plan'   => 'starter',
+            'subscription_plan'   => 'business',
             'subscription_status' => 'active',
         ]);
         $cashierRole = $this->createRole('cashier');
 
-        $token = $owner->createToken('starter-owner')->plainTextToken;
+        $token = $owner->createToken('business-owner')->plainTextToken;
 
-        // Starter allows 10 total users (1 owner + 9 other users)
+        // Business allows 10 total users (1 owner + 9 other users)
         for ($i = 1; $i <= 9; $i++) {
             $this->withHeader('Authorization', 'Bearer ' . $token)
                 ->postJson('/api/users', [
                     'name'     => "Staff {$i}",
-                    'username' => "starter_staff_{$i}_" . uniqid(),
+                    'username' => "business_staff_{$i}_" . uniqid(),
                     'password' => 'Password1!',
                     'role_ids' => [$cashierRole->id],
                 ])->assertStatus(201);
@@ -154,21 +154,21 @@ class PackageEntitlementsTest extends TestCase
         $this->withHeader('Authorization', 'Bearer ' . $token)
             ->postJson('/api/users', [
                 'name'     => 'Staff 10',
-                'username' => 'starter_staff_10_' . uniqid(),
+                'username' => 'business_staff_10_' . uniqid(),
                 'password' => 'Password1!',
                 'role_ids' => [$cashierRole->id],
             ])
             ->assertStatus(403)
             ->assertJsonPath('code', 'USER_LIMIT_REACHED');
 
-        // Starter blocks Customers, Suppliers, Invoices, Quotations, AI
+        // Business blocks Customers, Suppliers, Invoices, Quotations, AI
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/customers')->assertStatus(403);
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/suppliers')->assertStatus(403);
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/invoices')->assertStatus(403);
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/quotations')->assertStatus(403);
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/ai/status')->assertStatus(403);
 
-        // Starter allows Purchases & Stock Movements & Products & Categories
+        // Business allows Purchases & Stock Movements & Products & Categories
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/purchases')->assertStatus(200);
         $this->withHeader('Authorization', 'Bearer ' . $token)->getJson('/api/stock-movements')->assertStatus(200);
     }
@@ -176,7 +176,7 @@ class PackageEntitlementsTest extends TestCase
     public function test_developer_role_bypasses_expiry_module_restrictions_and_quotas(): void
     {
         [$tenant, $dev] = $this->createTenantWithUser('developer', [
-            'subscription_plan'       => 'starter',
+            'subscription_plan'       => 'business',
             'subscription_status'     => 'expired',
             'subscription_expires_at' => now()->subDays(10),
         ]);

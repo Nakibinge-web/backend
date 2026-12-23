@@ -40,7 +40,7 @@ class DeveloperSubscriptionController extends Controller
             ->orderByDesc('expires_at')
             ->orderByDesc('id');
 
-        // Filter: Exact canonical plan name (prevents "Business" from matching "Business Plus")
+        // Filter: Exact canonical plan name (prevents "Business" from matching "Business Plus" or "Business Max")
         if (!empty($validated['plan'])) {
             $canonical = SubscriptionService::normalizeToCorePlan($validated['plan']);
             $query->whereRaw('LOWER(plan_name) = ?', [strtolower($canonical)]);
@@ -216,12 +216,16 @@ class DeveloperSubscriptionController extends Controller
             'price'            => ['nullable', 'numeric', 'min:0'],
         ]);
 
-        // Normalize plan name case-insensitively
+        // Normalize plan name case-insensitively (including legacy aliases like Starter -> Business)
         $matchedPlan = null;
-        foreach ($availablePlans as $p) {
-            if (strcasecmp($p, $validated['plan_name']) === 0) {
-                $matchedPlan = $p;
-                break;
+        if (strcasecmp($validated['plan_name'], 'Starter') === 0) {
+            $matchedPlan = 'Business';
+        } else {
+            foreach ($availablePlans as $p) {
+                if (strcasecmp($p, $validated['plan_name']) === 0) {
+                    $matchedPlan = $p;
+                    break;
+                }
             }
         }
 

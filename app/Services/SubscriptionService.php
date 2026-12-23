@@ -20,6 +20,7 @@ class SubscriptionService
             'max_users'    => null,
             'max_products' => 500,
             'price'        => 0.00,
+            'annual_price' => 0.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => true,
@@ -33,6 +34,7 @@ class SubscriptionService
             'max_users'    => null,
             'max_products' => 500,
             'price'        => 0.00,
+            'annual_price' => 0.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => true,
@@ -40,12 +42,13 @@ class SubscriptionService
                 'purchases' => true, 'stock-movements' => true, 'reports' => true, 'ai' => true,
             ],
         ],
-        'Starter' => [
-            'name'         => 'Starter',
-            'slug'         => 'starter',
+        'Business' => [
+            'name'         => 'Business',
+            'slug'         => 'business',
             'max_users'    => 10,
             'max_products' => 200,
-            'price'        => 1000.00,
+            'price'        => 30000.00,
+            'annual_price' => 300000.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => false,
@@ -53,12 +56,13 @@ class SubscriptionService
                 'purchases' => true, 'stock-movements' => true, 'reports' => true, 'ai' => false,
             ],
         ],
-        'Business' => [
-            'name'         => 'Business',
-            'slug'         => 'business',
+        'Business Plus' => [
+            'name'         => 'Business Plus',
+            'slug'         => 'business_plus',
             'max_users'    => 10,
             'max_products' => 1000,
-            'price'        => 2000.00,
+            'price'        => 50000.00,
+            'annual_price' => 500000.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => true,
@@ -66,12 +70,13 @@ class SubscriptionService
                 'purchases' => true, 'stock-movements' => true, 'reports' => true, 'ai' => false,
             ],
         ],
-        'Business Plus' => [
-            'name'         => 'Business Plus',
-            'slug'         => 'business_plus',
+        'Business Max' => [
+            'name'         => 'Business Max',
+            'slug'         => 'business_max',
             'max_users'    => null,
             'max_products' => null,
-            'price'        => 3000.00,
+            'price'        => 100000.00,
+            'annual_price' => 1000000.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => true,
@@ -85,6 +90,7 @@ class SubscriptionService
             'max_users'    => 10,
             'max_products' => 2500,
             'price'        => 120000.00,
+            'annual_price' => 1200000.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => true,
@@ -98,6 +104,7 @@ class SubscriptionService
             'max_users'    => 100,
             'max_products' => 50000,
             'price'        => 300000.00,
+            'annual_price' => 3000000.00,
             'currency'     => 'UGX',
             'modules'      => [
                 'pos' => true, 'products' => true, 'categories' => true, 'suppliers' => true,
@@ -107,7 +114,7 @@ class SubscriptionService
         ],
     ];
 
-    public const CORE_PLANS = ['Free', 'Starter', 'Business', 'Business Plus'];
+    public const CORE_PLANS = ['Free', 'Business', 'Business Plus', 'Business Max'];
 
     public const ALWAYS_ENABLED_MODULES = [
         'overview',
@@ -131,8 +138,16 @@ class SubscriptionService
             return 'Free';
         }
 
+        if (in_array($normalized, ['starter', 'business'], true)) {
+            return 'Business';
+        }
+
         if (in_array($normalized, ['b+', 'business+', 'business plus', 'business plus (b+)'], true)) {
             return 'Business Plus';
+        }
+
+        if (in_array($normalized, ['bmax', 'b max', 'business max', 'business max (bmax)'], true)) {
+            return 'Business Max';
         }
 
         foreach (self::PLANS as $key => $def) {
@@ -146,7 +161,7 @@ class SubscriptionService
 
     /**
      * Resolve any raw plan string (including null/empty/legacy names) into one of the
-     * 4 canonical platform plans: Free, Starter, Business, or Business Plus.
+     * 4 canonical platform plans: Free, Business, Business Plus, or Business Max.
      */
     public static function normalizeToCorePlan(?string $rawPlan): string
     {
@@ -157,9 +172,9 @@ class SubscriptionService
 
         return match ($resolved) {
             'Free', 'Trial'                   => 'Free',
-            'Starter'                         => 'Starter',
-            'Business', 'Professional'        => 'Business',
-            'Business Plus', 'Enterprise'     => 'Business Plus',
+            'Starter', 'Business'             => 'Business',
+            'Business Plus', 'Professional'   => 'Business Plus',
+            'Business Max', 'Enterprise'      => 'Business Max',
             default                           => 'Free',
         };
     }
@@ -221,11 +236,11 @@ class SubscriptionService
         if ($resolved === 'Free') {
             return 'Free version only accepts 500 products, upgrade to add more products';
         }
-        if ($resolved === 'Starter') {
-            return 'Starter package only accepts 200 products, upgrade to add more products';
-        }
         if ($resolved === 'Business') {
-            return 'Business package only accepts 1000 products, upgrade to add more products';
+            return 'Business package only accepts 200 products, upgrade to add more products';
+        }
+        if ($resolved === 'Business Plus') {
+            return 'Business Plus package only accepts 1000 products, upgrade to add more products';
         }
 
         $limit = $maxProducts ?? 0;
@@ -297,8 +312,8 @@ class SubscriptionService
             ->count();
 
         if ($currentCount + $incomingCount > $maxUsers) {
-            if ($planKey === 'Starter') {
-                return 'Starter package only allows 10 users (1 owner and 9 other users), upgrade to add more users';
+            if ($planKey === 'Business') {
+                return 'Business package only allows 10 users (1 owner and 9 other users), upgrade to add more users';
             }
 
             return "{$planKey} package only accepts {$maxUsers} users, upgrade to add more users";
@@ -448,6 +463,8 @@ class SubscriptionService
     {
         if (strcasecmp($newPlanName, 'Trial') === 0) {
             $newPlanName = 'Free';
+        } elseif (strcasecmp($newPlanName, 'Starter') === 0) {
+            $newPlanName = 'Business';
         }
 
         if (!isset(self::PLANS[$newPlanName])) {
@@ -467,6 +484,9 @@ class SubscriptionService
             $expiresAt = $newPlanName === 'Free'
                 ? now()->addDays(Tenant::MONTHLY_DAYS)
                 : ($billingCycle === 'yearly' ? now()->addDays(Tenant::ANNUAL_DAYS) : now()->addDays(Tenant::MONTHLY_DAYS));
+            $defaultPrice = ($billingCycle === 'yearly' || $billingCycle === 'annual')
+                ? ($planDef['annual_price'] ?? $planDef['price'])
+                : $planDef['price'];
 
             $sub->update([
                 'plan_name'        => $newPlanName,
@@ -475,7 +495,7 @@ class SubscriptionService
                 'expires_at'       => $expiresAt,
                 'max_users'        => array_key_exists('max_users', $options) ? $options['max_users'] : $planDef['max_users'],
                 'max_products'     => array_key_exists('max_products', $options) ? $options['max_products'] : $planDef['max_products'],
-                'price'            => $isComplimentary ? 0.00 : ($options['price'] ?? $planDef['price']),
+                'price'            => $isComplimentary ? 0.00 : ($options['price'] ?? $defaultPrice),
                 'currency'         => $options['currency'] ?? $planDef['currency'],
                 'billing_cycle'    => $billingCycle,
                 'is_complimentary' => $isComplimentary,
@@ -555,7 +575,10 @@ class SubscriptionService
         }
 
         $paidAmount = $this->inferAmountFromPayments($tenant);
-        $price = $paidAmount !== null ? $paidAmount : (float) ($planDef['price'] ?? 0);
+        $defaultPrice = $cycle === 'yearly'
+            ? (float) ($planDef['annual_price'] ?? $planDef['price'] ?? 0)
+            : (float) ($planDef['price'] ?? 0);
+        $price = $paidAmount !== null ? $paidAmount : $defaultPrice;
 
         if ($existing) {
             $existingExpiresTs = $existing->expires_at?->getTimestamp();
@@ -630,7 +653,7 @@ class SubscriptionService
 
     /**
      * Backfill or synchronize ALL tenants so every tenant is attached to one of the
-     * 4 platform plans (Free, Starter, Business, Business Plus) with an expiry date.
+     * 4 platform plans (Free, Business, Business Plus, Business Max) with an expiry date.
      */
     public function syncMissingFromTenants(): void
     {
@@ -650,7 +673,11 @@ class SubscriptionService
                 ?? now()->addDays(Tenant::MONTHLY_DAYS);
 
             $tenantUpdates = [];
-            if (empty($tenant->subscription_plan) || strcasecmp((string) $tenant->subscription_plan, 'trial') === 0) {
+            if (
+                empty($tenant->subscription_plan)
+                || strcasecmp((string) $tenant->subscription_plan, 'trial') === 0
+                || strcasecmp((string) $tenant->subscription_plan, 'starter') === 0
+            ) {
                 $tenantUpdates['subscription_plan'] = $expectedSlug;
             }
             if (empty($tenant->subscription_status) || strtolower((string) $tenant->subscription_status) === 'inactive') {

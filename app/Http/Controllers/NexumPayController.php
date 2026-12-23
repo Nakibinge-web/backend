@@ -30,14 +30,14 @@ class NexumPayController extends Controller
      * Subscription Plans Catalog (UGX)
      */
     protected array $planCatalog = [
-        'starter' => [
-            'id'                => 'starter',
-            'name'              => 'Starter Plan',
-            'badge'             => 'Solo Retailers',
+        'business' => [
+            'id'                => 'business',
+            'name'              => 'Business Plan',
+            'badge'             => 'Essential Suite',
             'tagline'           => 'Essential retail tools for getting organized with core operations.',
-            'monthlyPrice'      => 1000,
-            'annualMonthlyRate' => 1000,
-            'annualPrice'       => 1000,
+            'monthlyPrice'      => 30000,
+            'annualMonthlyRate' => 25000,
+            'annualPrice'       => 300000,
             'currency'          => 'UGX',
             'features'          => [
                 'Up to 200 products',
@@ -50,37 +50,37 @@ class NexumPayController extends Controller
                 'Reports',
             ],
         ],
-        'business' => [
-            'id'                => 'business',
-            'name'              => 'Business Plan',
+        'business_plus' => [
+            'id'                => 'business_plus',
+            'name'              => 'Business Plus',
             'badge'             => 'Growing Teams',
             'tagline'           => 'For growing stores managing customers, suppliers, and official documents.',
-            'monthlyPrice'      => 2000,
-            'annualMonthlyRate' => 2000,
-            'annualPrice'       => 2000,
+            'monthlyPrice'      => 50000,
+            'annualMonthlyRate' => 41667,
+            'annualPrice'       => 500000,
             'currency'          => 'UGX',
             'features'          => [
                 'Up to 1,000 products',
                 'Up to 10 staff users',
-                'All features in Starter',
+                'All features in Business',
                 'Customers management',
                 'Suppliers management',
                 'Documents (Invoices and Quotations)',
             ],
         ],
-        'business_plus' => [
-            'id'                => 'business_plus',
-            'name'              => 'Business Plus (B+)',
+        'business_max' => [
+            'id'                => 'business_max',
+            'name'              => 'Business Max',
             'badge'             => 'Most Popular',
             'tagline'           => 'Unrestricted products, users, and AI-powered business intelligence.',
-            'monthlyPrice'      => 3000,
-            'annualMonthlyRate' => 3000,
-            'annualPrice'       => 3000,
+            'monthlyPrice'      => 100000,
+            'annualMonthlyRate' => 83333,
+            'annualPrice'       => 1000000,
             'currency'          => 'UGX',
             'features'          => [
                 'Unlimited products',
                 'Unlimited users',
-                'All features in Business',
+                'All features in Business Plus',
                 'AI Assistant & insights',
             ],
         ],
@@ -121,7 +121,7 @@ class NexumPayController extends Controller
     {
         $request->validate([
             'phone'          => 'required|string|min:9|max:20',
-            'plan_id'        => 'required|string|in:starter,business,business_plus',
+            'plan_id'        => 'required|string|in:starter,business,business_plus,business_max',
             'billing_cycle'  => 'required|string|in:monthly,annual',
             'customer_name'  => 'required|string|max:255',
             'customer_email' => 'required|email|max:255',
@@ -130,6 +130,9 @@ class NexumPayController extends Controller
         ]);
 
         $planKey = strtolower($request->plan_id);
+        if ($planKey === 'starter') {
+            $planKey = 'business';
+        }
         $plan    = $this->planCatalog[$planKey] ?? null;
 
         if (!$plan) {
@@ -672,8 +675,8 @@ class NexumPayController extends Controller
             'phone_number'   => $transaction?->phone_number ?? ($cached['customer_phone'] ?? ''),
             'msisdn'         => $transaction?->msisdn ?? ($cached['msisdn'] ?? ''),
             'network'        => $transaction?->network ?? ($cached['network'] ?? 'MTN'),
-            'plan_id'        => $transaction?->plan_id ?? ($cached['plan_id'] ?? 'starter'),
-            'plan_name'      => $transaction?->plan_name ?? ($cached['plan_name'] ?? 'Starter Plan'),
+            'plan_id'        => $transaction?->plan_id ?? ($cached['plan_id'] ?? 'business'),
+            'plan_name'      => $transaction?->plan_name ?? ($cached['plan_name'] ?? 'Business Plan'),
             'billing_cycle'  => $transaction?->billing_cycle ?? ($cached['billing_cycle'] ?? 'monthly'),
             'amount'         => (float) ($transaction?->amount ?? ($cached['amount'] ?? 0)),
             'narration'      => $transaction?->narration ?? 'Catalog Plus Subscription',
@@ -782,7 +785,7 @@ class NexumPayController extends Controller
     protected function activateSubscription(?NexumPayTransaction $transaction, ?array $cached): ?Tenant
     {
         $customerEmail = $transaction?->customer_email ?? ($cached['customer_email'] ?? null);
-        $planId        = strtolower(trim((string) ($transaction?->plan_id ?? ($cached['plan_id'] ?? 'starter'))));
+        $planId        = strtolower(trim((string) ($transaction?->plan_id ?? ($cached['plan_id'] ?? 'business'))));
         $billingCycle  = $transaction?->billing_cycle ?? ($cached['billing_cycle'] ?? 'monthly');
         $txKey         = $transaction?->reference_id ?? ($cached['reference_id'] ?? $transaction?->client_ref ?? ($cached['client_ref'] ?? null));
 
@@ -874,8 +877,8 @@ class NexumPayController extends Controller
             'internal_ref'             => $internalRef,
             'financial_transaction_id' => $internalRef,
             'status'                   => $transaction?->status ?? ($cached['status'] ?? 'PENDING'),
-            'plan_id'                  => $transaction?->plan_id ?? ($cached['plan_id'] ?? 'starter'),
-            'plan_name'                => $transaction?->plan_name ?? ($cached['plan_name'] ?? 'Starter Plan'),
+            'plan_id'                  => $transaction?->plan_id ?? ($cached['plan_id'] ?? 'business'),
+            'plan_name'                => $transaction?->plan_name ?? ($cached['plan_name'] ?? 'Business Plan'),
             'billing_cycle'            => $transaction?->billing_cycle ?? ($cached['billing_cycle'] ?? 'monthly'),
             'amount'                   => (float) ($transaction?->amount ?? ($cached['amount'] ?? 0)),
             'currency'                 => 'UGX',

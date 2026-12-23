@@ -284,9 +284,9 @@ class NexumPayImmediateUssdTest extends TestCase
             'nexumpay.simulation_mode' => true,
         ]);
 
-        // Case 1: Annual Starter (300 days remaining!) switches to Business Monthly (30 days) -> must cancel 300 days and leave ONLY 30 days
+        // Case 1: Annual Business (300 days remaining!) switches to Business Plus Monthly (30 days) -> must cancel 300 days and leave ONLY 30 days
         [$tenant1, $owner1] = $this->createTenantAndOwner([
-            'subscription_plan'       => 'Starter Plan',
+            'subscription_plan'       => 'Business Plan',
             'subscription_status'     => 'active',
             'subscription_expires_at' => now()->addDays(300),
         ]);
@@ -294,57 +294,59 @@ class NexumPayImmediateUssdTest extends TestCase
 
         $init1 = $this->actingAs($owner1, 'sanctum')->postJson('/api/nexumpay/initiate', [
             'phone'          => '0772123456',
-            'plan_id'        => 'business',
+            'plan_id'        => 'business_plus',
             'billing_cycle'  => 'monthly',
             'customer_name'  => $owner1->name,
             'customer_email' => $tenant1->email,
             'business_name'  => $tenant1->name,
-        ])->assertStatus(200);
+        ])->assertStatus(200)
+          ->assertJsonPath('amount', 50000);
 
         $this->postJson('/api/nexumpay/simulate/' . $init1->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
-            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business')
+            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_plus')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 30);
 
         $tenant1->refresh();
-        $this->assertSame('business', $tenant1->subscription_plan);
+        $this->assertSame('business_plus', $tenant1->subscription_plan);
         $this->assertSame(30, $tenant1->remainingSubscriptionDays());
 
-        // Case 2: Business (25 days remaining) switches to Business Plus Annual (365 days) -> must cancel 25 days and leave ONLY 365 days
+        // Case 2: Business Plus (25 days remaining) switches to Business Max Annual (365 days) -> must cancel 25 days and leave ONLY 365 days
         [$tenant2, $owner2] = $this->createTenantAndOwner([
-            'subscription_plan'       => 'business',
+            'subscription_plan'       => 'business_plus',
             'subscription_status'     => 'active',
             'subscription_expires_at' => now()->addDays(25),
         ]);
 
         $init2 = $this->actingAs($owner2, 'sanctum')->postJson('/api/nexumpay/initiate', [
             'phone'          => '0701123456',
-            'plan_id'        => 'business_plus',
+            'plan_id'        => 'business_max',
             'billing_cycle'  => 'annual',
             'customer_name'  => $owner2->name,
             'customer_email' => $tenant2->email,
             'business_name'  => $tenant2->name,
-        ])->assertStatus(200);
+        ])->assertStatus(200)
+          ->assertJsonPath('amount', 1000000);
 
         $this->postJson('/api/nexumpay/simulate/' . $init2->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
-            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_plus')
+            ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_max')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 365);
 
         $tenant2->refresh();
-        $this->assertSame('business_plus', $tenant2->subscription_plan);
+        $this->assertSame('business_max', $tenant2->subscription_plan);
         $this->assertSame(365, $tenant2->remainingSubscriptionDays());
 
-        // Case 3: Free plan (28 days remaining) switches to Starter Monthly (30 days) -> must cancel 28 days and leave ONLY 30 days
+        // Case 3: Free plan (28 days remaining) switches to Business Monthly (30 days) -> must cancel 28 days and leave ONLY 30 days
         [$tenant3] = $this->createTenantAndOwner([
             'subscription_plan'       => 'free',
             'subscription_status'     => 'trial',
             'subscription_expires_at' => now()->addDays(28),
         ]);
 
-        $tenant3->applySubscriptionPurchase('starter', 'monthly');
+        $tenant3->applySubscriptionPurchase('business', 'monthly');
         $tenant3->refresh();
-        $this->assertSame('starter', $tenant3->subscription_plan);
+        $this->assertSame('business', $tenant3->subscription_plan);
         $this->assertSame(30, $tenant3->remainingSubscriptionDays());
     }
 }
