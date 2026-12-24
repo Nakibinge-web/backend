@@ -126,8 +126,23 @@ class NexumPayController extends Controller
             'customer_name'  => 'required|string|max:255',
             'customer_email' => 'required|email|max:255',
             'business_name'  => 'nullable|string|max:255',
-            'renewal_token'  => 'nullable|string',
         ]);
+
+        $user = $request->user();
+        if (!$user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Authentication is required to initiate a payment.',
+            ], 401);
+        }
+
+        $tenantId = $user->tenant_id;
+        if (!$tenantId) {
+            return response()->json([
+                'success' => false,
+                'message' => 'No active business workspace associated with your account.',
+            ], 403);
+        }
 
         $planKey = strtolower($request->plan_id);
         if ($planKey === 'starter') {
@@ -145,39 +160,13 @@ class NexumPayController extends Controller
         $cycle     = strtolower($request->billing_cycle);
         $amountUgx = ($cycle === 'annual') ? $plan['annualPrice'] : $plan['monthlyPrice'];
 
-        // Unique identifiers
+        // Cryptographically strong unique identifiers (collision-free under concurrent bursts)
         $referenceId = (string) Str::uuid();
-        // NexumPay client_ref / reference
-        $clientRef   = 'NXP' . now()->format('ymdHis') . rand(100, 999);
+        $clientRef   = 'NXP' . now()->format('ymdHis') . strtoupper(bin2hex(random_bytes(4)));
 
         $localPhone  = $this->nexumPay->formatLocalPhone($request->phone);
         $msisdn      = $this->nexumPay->formatMsisdn($request->phone);
         $network     = $this->nexumPay->detectNetwork($request->phone);
-
-        // Identify current authenticated user/tenant if present, or verified renewal token / tenant email
-        $user     = auth('sanctum')->user();
-        $tenantId = $user?->tenant_id;
-
-        if (!$tenantId && $request->filled('renewal_token')) {
-            try {
-                $decryptedId = (int) Crypt::decryptString($request->renewal_token);
-                if ($decryptedId > 0 && Tenant::where('id', $decryptedId)->exists()) {
-                    $tenantId = $decryptedId;
-                }
-            } catch (Exception $e) {
-                // Ignore invalid/tampered renewal token and fall back to email lookup
-            }
-        }
-
-        if (!$tenantId) {
-            try {
-                $normalizedEmail = strtolower(trim($request->customer_email));
-                $existingTenant = Tenant::whereRaw('LOWER(email) = ?', [$normalizedEmail])->first();
-                $tenantId = $existingTenant?->id;
-            } catch (Exception $e) {
-                // Ignore if DB not migrated yet
-            }
-        }
 
         $narration = "Catalog Plus {$plan['name']} (" . ucfirst($cycle) . ")";
 
@@ -317,7 +306,7 @@ class NexumPayController extends Controller
      * GET /api/nexumpay/status/{reference}
      * Polls NexumPay /platform/api/transaction_status by reference_id or client_ref.
      */
-    public function status(string $reference)
+    public function status(Request $request, string $reference)
     {
         $transaction = null;
         try {
@@ -335,6 +324,13 @@ class NexumPayController extends Controller
                 'success' => false,
                 'message' => 'Transaction reference not found.',
             ], 404);
+        }
+
+        if (!$this->userCanAccessTransaction($request, $transaction, $cached)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You are not authorized to access this payment transaction.',
+            ], 403);
         }
 
         $currentStatus = strtoupper($transaction?->status ?? $cached['status'] ?? 'PENDING');
@@ -473,6 +469,13 @@ class NexumPayController extends Controller
             ], 404);
         }
 
+        if (!$this->userCanAccessTransaction($request, $transaction, $cached)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You are not authorized to simulate this payment transaction.',
+            ], 403);
+        }
+
         $clientRef   = $transaction?->client_ref ?? $cached['client_ref'] ?? $reference;
         $referenceId = $transaction?->reference_id ?? $cached['reference_id'] ?? $reference;
         $internalRef = (string) Str::uuid();
@@ -576,6 +579,13 @@ class NexumPayController extends Controller
                 'success' => false,
                 'message' => 'Transaction reference not found.',
             ], 404);
+        }
+
+        if (!$this->userCanAccessTransaction($request, $transaction, $cached)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You are not authorized to update this payment transaction.',
+            ], 403);
         }
 
         $currentStatus = strtoupper((string) ($transaction?->status ?? $cached['status'] ?? 'PENDING'));
@@ -685,6 +695,31 @@ class NexumPayController extends Controller
         ProcessNexumPayPaymentJob::dispatch($jobPayload, 'webhook', $payload);
 
         return response()->json(['status' => 'OK', 'queued' => true, 'message' => 'Webhook queued for processing']);
+    }
+
+    /**
+     * Ensure the authenticated user belongs to the tenant that owns this transaction.
+     */
+    protected function userCanAccessTransaction(
+        Request $request,
+        ?NexumPayTransaction $transaction,
+        ?array $cached
+    ): bool {
+        $user = $request->user();
+        if (!$user) {
+            return false;
+        }
+        if (method_exists($user, 'hasRole') && $user->hasRole('developer')) {
+            return true;
+        }
+
+        $txTenantId = $transaction?->tenant_id ?? ($cached['tenant_id'] ?? null);
+        if ($txTenantId !== null) {
+            return (int) $txTenantId === (int) $user->tenant_id;
+        }
+
+        $txUserId = $transaction?->user_id ?? ($cached['user_id'] ?? null);
+        return $txUserId !== null && (int) $txUserId === (int) $user->id;
     }
 
     /**

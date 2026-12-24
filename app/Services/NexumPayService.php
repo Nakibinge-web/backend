@@ -125,62 +125,78 @@ class NexumPayService
         $cacheKey = 'nexumpay_auth_token_' . md5($this->walletAddress . ':' . $this->username);
 
         try {
-            if (Cache::has($cacheKey)) {
-                return (string) Cache::get($cacheKey);
+            $cached = Cache::get($cacheKey);
+            if (!empty($cached)) {
+                return (string) $cached;
             }
         } catch (Exception $e) {
             // Ignore cache driver issues
         }
 
-        $url = $this->baseUrl . '/platform/api/generate_auth_token';
-
-        $response = Http::withHeaders([
-            'Content-Type' => 'application/json',
-            'Accept'       => 'application/json',
-        ])
-        ->withoutVerifying()
-        ->timeout(20)
-        ->post($url, [
-            'username'       => $this->username,
-            'password'       => $this->password,
-            'wallet_address' => $this->walletAddress,
-        ]);
-
-        $data = $response->json();
-
-        if (!$response->successful() || strtoupper((string) ($data['status'] ?? '')) !== 'OK') {
-            $msg = $data['message'] ?? (is_string($data['details'] ?? null) ? $data['details'] : null) ?? $response->body();
-            if (is_array($msg)) {
-                $msg = json_encode($msg);
+        $fetchToken = function () use ($cacheKey): string {
+            try {
+                $cached = Cache::get($cacheKey);
+                if (!empty($cached)) {
+                    return (string) $cached;
+                }
+            } catch (Exception $e) {
+                // Ignore cache driver issues
             }
-            Log::error('NexumPay: Failed to generate Auth Token', [
-                'status' => $response->status(),
-                'body'   => $data ?? $response->body(),
+
+            $url = $this->baseUrl . '/platform/api/generate_auth_token';
+
+            $response = Http::withHeaders([
+                'Content-Type' => 'application/json',
+                'Accept'       => 'application/json',
+            ])
+            ->withoutVerifying()
+            ->timeout(20)
+            ->post($url, [
+                'username'       => $this->username,
+                'password'       => $this->password,
+                'wallet_address' => $this->walletAddress,
             ]);
-            throw new Exception('NexumPay Auth Token error: ' . $msg);
-        }
 
-        $token = $data['details']['auth_token']
-            ?? $data['details']['token']
-            ?? $data['auth_token']
-            ?? $data['token']
-            ?? null;
+            $data = $response->json();
 
-        if (!$token) {
-            throw new Exception('NexumPay generate_auth_token did not return a valid token.');
-        }
+            if (!$response->successful() || strtoupper((string) ($data['status'] ?? '')) !== 'OK') {
+                $msg = $data['message'] ?? (is_string($data['details'] ?? null) ? $data['details'] : null) ?? $response->body();
+                if (is_array($msg)) {
+                    $msg = json_encode($msg);
+                }
+                Log::error('NexumPay: Failed to generate Auth Token', [
+                    'status' => $response->status(),
+                    'body'   => $data ?? $response->body(),
+                ]);
+                throw new Exception('NexumPay Auth Token error: ' . $msg);
+            }
 
-        try {
-            Cache::put($cacheKey, $token, 3600);
-        } catch (Exception $e) {
-            // Ignore cache driver issues
-        }
+            $token = $data['details']['auth_token']
+                ?? $data['details']['token']
+                ?? $data['auth_token']
+                ?? $data['token']
+                ?? null;
 
-        return (string) $token;
+            if (!$token) {
+                throw new Exception('NexumPay generate_auth_token did not return a valid token.');
+            }
+
+            try {
+                Cache::put($cacheKey, $token, 3600);
+            } catch (Exception $e) {
+                // Ignore cache driver issues
+            }
+
+            return (string) $token;
+        };
+
+        return $this->runWithCacheLock($cacheKey . ':lock', $fetchToken);
     }
 
     /**
      * Step 2: Exchange the Auth Token + Wallet Address for a short-lived API Key (valid 120s).
+     * Uses an atomic cache lock with double-check so concurrent payment bursts do not
+     * stampede /platform/api/generate_api_key when the 85s cache expires.
      * Endpoint: POST /platform/api/generate_api_key
      */
     public function generateApiKey(bool $forceRefresh = false): string
@@ -190,60 +206,93 @@ class NexumPayService
 
         if (!$forceRefresh) {
             try {
-                if (Cache::has($cacheKey)) {
-                    return (string) Cache::get($cacheKey);
+                $cached = Cache::get($cacheKey);
+                if (!empty($cached)) {
+                    return (string) $cached;
                 }
             } catch (Exception $e) {
                 // Ignore cache driver issues
             }
         }
 
-        $url = $this->baseUrl . '/platform/api/generate_api_key';
-
-        Log::info('NexumPay: Generating short-lived API key', [
-            'url'            => $url,
-            'wallet_address' => $this->walletAddress,
-        ]);
-
-        $response = Http::withHeaders([
-            'Authorization' => 'Bearer ' . $authToken,
-            'Content-Type'  => 'application/json',
-            'Accept'        => 'application/json',
-        ])
-        ->withoutVerifying()
-        ->timeout(20)
-        ->post($url, [
-            'wallet_address' => $this->walletAddress,
-        ]);
-
-        $data = $response->json();
-
-        if (!$response->successful() || strtoupper((string) ($data['status'] ?? '')) !== 'OK') {
-            $msg = $data['message'] ?? (is_string($data['details'] ?? null) ? $data['details'] : null) ?? $response->body();
-            if (is_array($msg)) {
-                $msg = json_encode($msg);
+        $fetchApiKey = function () use ($authToken, $cacheKey, $forceRefresh): string {
+            if (!$forceRefresh) {
+                try {
+                    $cached = Cache::get($cacheKey);
+                    if (!empty($cached)) {
+                        return (string) $cached;
+                    }
+                } catch (Exception $e) {
+                    // Ignore cache driver issues
+                }
             }
-            Log::error('NexumPay: generate_api_key failed', [
-                'http_status' => $response->status(),
-                'response'    => $data ?? $response->body(),
+
+            $url = $this->baseUrl . '/platform/api/generate_api_key';
+
+            Log::info('NexumPay: Generating short-lived API key', [
+                'url'            => $url,
+                'wallet_address' => $this->walletAddress,
             ]);
-            throw new Exception('NexumPay API key generation failed: ' . $msg);
-        }
 
-        $apiKey = $data['details']['api_key'] ?? $data['api_key'] ?? null;
+            $response = Http::withHeaders([
+                'Authorization' => 'Bearer ' . $authToken,
+                'Content-Type'  => 'application/json',
+                'Accept'        => 'application/json',
+            ])
+            ->withoutVerifying()
+            ->timeout(20)
+            ->post($url, [
+                'wallet_address' => $this->walletAddress,
+            ]);
 
-        if (!$apiKey) {
-            throw new Exception('NexumPay generate_api_key response missing details.api_key.');
-        }
+            $data = $response->json();
 
-        // NexumPay API keys expire in 120 seconds; cache for 85 seconds
+            if (!$response->successful() || strtoupper((string) ($data['status'] ?? '')) !== 'OK') {
+                $msg = $data['message'] ?? (is_string($data['details'] ?? null) ? $data['details'] : null) ?? $response->body();
+                if (is_array($msg)) {
+                    $msg = json_encode($msg);
+                }
+                Log::error('NexumPay: generate_api_key failed', [
+                    'http_status' => $response->status(),
+                    'response'    => $data ?? $response->body(),
+                ]);
+                throw new Exception('NexumPay API key generation failed: ' . $msg);
+            }
+
+            $apiKey = $data['details']['api_key'] ?? $data['api_key'] ?? null;
+
+            if (!$apiKey) {
+                throw new Exception('NexumPay generate_api_key response missing details.api_key.');
+            }
+
+            // NexumPay API keys expire in 120 seconds; cache for 85 seconds
+            try {
+                Cache::put($cacheKey, $apiKey, 85);
+            } catch (Exception $e) {
+                // Ignore cache driver issues
+            }
+
+            return (string) $apiKey;
+        };
+
+        return $this->runWithCacheLock($cacheKey . ':lock', $fetchApiKey);
+    }
+
+    /**
+     * Execute a cache-refresh closure under a short atomic lock to prevent stampedes.
+     * Falls back to direct execution if the active cache store does not support locks.
+     */
+    protected function runWithCacheLock(string $lockKey, callable $callback): string
+    {
         try {
-            Cache::put($cacheKey, $apiKey, 85);
-        } catch (Exception $e) {
-            // Ignore cache driver issues
+            $lock = Cache::lock($lockKey, 15);
+            return (string) $lock->block(10, $callback);
+        } catch (\BadMethodCallException $e) {
+            return (string) $callback();
+        } catch (\Illuminate\Contracts\Cache\LockTimeoutException $e) {
+            Log::warning("NexumPay: Cache lock timeout on {$lockKey}, executing directly.");
+            return (string) $callback();
         }
-
-        return (string) $apiKey;
     }
 
     /**

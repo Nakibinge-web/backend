@@ -214,7 +214,7 @@ class NexumPayImmediateUssdTest extends TestCase
             'status'         => 'PENDING',
         ]);
 
-        $statusRes = $this->getJson('/api/nexumpay/status/NXP-POLL-FAIL-1');
+        $statusRes = $this->actingAs($owner, 'sanctum')->getJson('/api/nexumpay/status/NXP-POLL-FAIL-1');
         $statusRes->assertStatus(200)
             ->assertJsonPath('status', 'FAILED');
         $this->assertStringContainsString('try again later', strtolower((string) $statusRes->json('message')));
@@ -240,7 +240,7 @@ class NexumPayImmediateUssdTest extends TestCase
             'status'         => 'PENDING',
         ]);
 
-        $this->postJson('/api/nexumpay/fail/NXP-TIMEOUT-1', [
+        $this->actingAs($owner, 'sanctum')->postJson('/api/nexumpay/fail/NXP-TIMEOUT-1', [
             'status' => 'TIMEOUT',
             'reason' => 'USSD PIN prompt timed out after 120 seconds',
         ])->assertStatus(200)->assertJsonPath('status', 'TIMEOUT');
@@ -267,7 +267,7 @@ class NexumPayImmediateUssdTest extends TestCase
             'status'         => 'SUCCESSFUL',
         ]);
 
-        $this->postJson('/api/nexumpay/fail/NXP-SUCCESS-1', [
+        $this->actingAs($owner, 'sanctum')->postJson('/api/nexumpay/fail/NXP-SUCCESS-1', [
             'status' => 'TIMEOUT',
         ])->assertStatus(200)->assertJsonPath('status', 'SUCCESSFUL');
 
@@ -302,7 +302,8 @@ class NexumPayImmediateUssdTest extends TestCase
         ])->assertStatus(200)
           ->assertJsonPath('amount', 50000);
 
-        $this->postJson('/api/nexumpay/simulate/' . $init1->json('client_ref'), ['action' => 'SUCCESS'])
+        $this->actingAs($owner1, 'sanctum')
+            ->postJson('/api/nexumpay/simulate/' . $init1->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_plus')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 30);
@@ -328,7 +329,8 @@ class NexumPayImmediateUssdTest extends TestCase
         ])->assertStatus(200)
           ->assertJsonPath('amount', 1000000);
 
-        $this->postJson('/api/nexumpay/simulate/' . $init2->json('client_ref'), ['action' => 'SUCCESS'])
+        $this->actingAs($owner2, 'sanctum')
+            ->postJson('/api/nexumpay/simulate/' . $init2->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_max')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 365);
@@ -348,5 +350,146 @@ class NexumPayImmediateUssdTest extends TestCase
         $tenant3->refresh();
         $this->assertSame('business', $tenant3->subscription_plan);
         $this->assertSame(30, $tenant3->remainingSubscriptionDays());
+    }
+
+    public function test_unauthenticated_payment_requests_are_rejected_and_cross_tenant_access_is_blocked(): void
+    {
+        config([
+            'nexumpay.wallet_address'  => '',
+            'nexumpay.auth_token'      => '',
+            'nexumpay.username'        => '',
+            'nexumpay.password'        => '',
+            'nexumpay.simulation_mode' => true,
+        ]);
+
+        [$tenantA, $ownerA] = $this->createTenantAndOwner();
+        [$tenantB, $ownerB] = $this->createTenantAndOwner();
+
+        // Owner A creates a valid authenticated payment
+        $initA = $this->actingAs($ownerA, 'sanctum')->postJson('/api/nexumpay/initiate', [
+            'phone'          => '0772123456',
+            'plan_id'        => 'business',
+            'billing_cycle'  => 'monthly',
+            'customer_name'  => $ownerA->name,
+            'customer_email' => $tenantA->email,
+            'business_name'  => $tenantA->name,
+        ])->assertStatus(200);
+
+        $refA = $initA->json('client_ref');
+
+        // Clear auth guard so subsequent requests are truly unauthenticated guests
+        app('auth')->forgetGuards();
+
+        $this->getJson('/api/nexumpay/plans')->assertStatus(401);
+        $this->getJson('/api/nexumpay/config-check')->assertStatus(401);
+        $this->postJson('/api/nexumpay/initiate', [
+            'phone'          => '0772123456',
+            'plan_id'        => 'business',
+            'billing_cycle'  => 'monthly',
+            'customer_name'  => 'Guest',
+            'customer_email' => 'guest@example.com',
+        ])->assertStatus(401);
+        $this->getJson("/api/nexumpay/status/{$refA}")->assertStatus(401);
+        $this->postJson("/api/nexumpay/fail/{$refA}", ['status' => 'TIMEOUT'])->assertStatus(401);
+        $this->postJson("/api/nexumpay/simulate/{$refA}", ['action' => 'SUCCESS'])->assertStatus(401);
+
+        // MTN MoMo user-facing endpoints also reject unauthenticated requests
+        $this->getJson('/api/momo/plans')->assertStatus(401);
+        $this->getJson('/api/momo/config-check')->assertStatus(401);
+        $this->postJson('/api/momo/initiate', [
+            'phone'          => '0772123456',
+            'plan_id'        => 'business',
+            'billing_cycle'  => 'monthly',
+            'customer_name'  => 'Guest',
+            'customer_email' => 'guest@example.com',
+        ])->assertStatus(401);
+        $this->getJson('/api/momo/status/some-ref')->assertStatus(401);
+
+        // Cross-tenant isolation: Owner B (authenticated) cannot read or mutate Owner A's transaction
+        $this->actingAs($ownerB, 'sanctum')->getJson("/api/nexumpay/status/{$refA}")->assertStatus(403);
+        $this->actingAs($ownerB, 'sanctum')->postJson("/api/nexumpay/fail/{$refA}", ['status' => 'TIMEOUT'])->assertStatus(403);
+        $this->actingAs($ownerB, 'sanctum')->postJson("/api/nexumpay/simulate/{$refA}", ['action' => 'SUCCESS'])->assertStatus(403);
+
+        // Server-to-server webhook remains reachable without user Sanctum token
+        app('auth')->forgetGuards();
+        $this->postJson('/api/nexumpay/webhook', [
+            'client_ref' => $refA,
+            'status'     => 'SUCCESS',
+        ])->assertStatus(200);
+    }
+
+    public function test_concurrent_payment_hardening_unique_refs_shared_ip_polling_and_api_key_cache_lock(): void
+    {
+        config([
+            'nexumpay.base_url'                    => 'https://nexumpay.test',
+            'nexumpay.wallet_address'              => 'WALLET_CONCURRENT',
+            'nexumpay.auth_token'                  => 'AUTH_CONCURRENT_TOKEN',
+            'nexumpay.simulation_mode'             => false,
+            'ratelimit.payments_init_per_minute'   => 10,
+            'ratelimit.payments_status_per_minute' => 3,
+        ]);
+
+        Http::fake([
+            'https://nexumpay.test/platform/api/generate_api_key' => Http::response([
+                'status'  => 'OK',
+                'details' => ['api_key' => 'CACHED_SHARED_KEY_001'],
+            ], 200),
+            'https://nexumpay.test/platform/api/request_payment' => Http::response([
+                'status'  => 'OK',
+                'message' => 'USSD prompt sent',
+            ], 200),
+            'https://nexumpay.test/platform/api/transaction_status' => Http::response([
+                'status'  => 'OK',
+                'details' => ['status' => 'PENDING'],
+            ], 200),
+        ]);
+
+        // 10 distinct users paying and polling from the EXACT same shared office Wi-Fi IP
+        $sharedIp = '198.51.100.77';
+        $refs = [];
+
+        for ($i = 1; $i <= 10; $i++) {
+            [$tenant, $owner] = $this->createTenantAndOwner();
+            $token = $owner->createToken("concurrent-user-{$i}")->plainTextToken;
+
+            app('auth')->forgetGuards();
+            app()->forgetInstance('current_tenant');
+            $initRes = $this->flushHeaders()
+                ->withServerVariables(['REMOTE_ADDR' => $sharedIp])
+                ->withHeader('Authorization', 'Bearer ' . $token)
+                ->postJson('/api/nexumpay/initiate', [
+                    'phone'          => '07721000' . str_pad((string) $i, 2, '0', STR_PAD_LEFT),
+                    'plan_id'        => 'business',
+                    'billing_cycle'  => 'monthly',
+                    'customer_name'  => $owner->name,
+                    'customer_email' => $tenant->email,
+                    'business_name'  => $tenant->name,
+                ]);
+
+            $this->assertSame(200, $initRes->status(), "User #{$i} initiate failed: " . $initRes->getContent());
+            $ref = (string) $initRes->json('client_ref');
+            $this->assertMatchesRegularExpression('/^NXP\d{12}[A-F0-9]{8}$/', $ref);
+            $refs[] = $ref;
+
+            // Each user polls 3 times on the same shared IP without colliding with the other 9 users
+            for ($poll = 1; $poll <= 3; $poll++) {
+                $pollRes = $this->flushHeaders()
+                    ->withServerVariables(['REMOTE_ADDR' => $sharedIp])
+                    ->withHeader('Authorization', 'Bearer ' . $token)
+                    ->getJson("/api/nexumpay/status/{$ref}");
+                $this->assertSame(200, $pollRes->status(), "User #{$i} poll #{$poll} failed: " . $pollRes->getContent());
+                $pollRes->assertJsonPath('status', 'PENDING');
+            }
+        }
+
+        // All 10 client_ref values are strictly unique
+        $this->assertCount(10, array_unique($refs));
+
+        // API key was fetched ONCE and reused across all 10 initiations + 30 polls
+        Http::assertSentCount(41); // 1 generate_api_key + 10 request_payment + 30 transaction_status
+        $apiKeyCalls = collect(Http::recorded())->filter(
+            fn ($pair) => str_contains((string) $pair[0]->url(), '/platform/api/generate_api_key')
+        );
+        $this->assertCount(1, $apiKeyCalls);
     }
 }

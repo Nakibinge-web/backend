@@ -327,7 +327,8 @@ class SubscriptionExpiryTest extends TestCase
 
         $ref = $initRes->json('client_ref');
 
-        $this->postJson("/api/nexumpay/simulate/{$ref}", ['action' => 'SUCCESS'])
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->postJson("/api/nexumpay/simulate/{$ref}", ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'SUCCESSFUL')
             ->assertJsonPath('transaction.tenant_subscription.is_subscription_expired', false)
@@ -356,7 +357,8 @@ class SubscriptionExpiryTest extends TestCase
             ])->assertStatus(200)
               ->assertJsonPath('amount', 50000);
 
-        $this->postJson('/api/nexumpay/simulate/' . $initBizPlus->json('client_ref'), ['action' => 'SUCCESS'])
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->postJson('/api/nexumpay/simulate/' . $initBizPlus->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'SUCCESSFUL')
             ->assertJsonPath('transaction.tenant_subscription.enabled_modules.invoices', true);
@@ -421,7 +423,8 @@ class SubscriptionExpiryTest extends TestCase
 
         $ref = $initRes->json('client_ref');
 
-        $simRes = $this->postJson("/api/nexumpay/simulate/{$ref}", ['action' => 'SUCCESS'])
+        $simRes = $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->postJson("/api/nexumpay/simulate/{$ref}", ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('status', 'SUCCESSFUL')
             ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business')
@@ -440,7 +443,8 @@ class SubscriptionExpiryTest extends TestCase
             'status'     => 'SUCCESS',
         ])->assertStatus(200);
 
-        $this->getJson("/api/nexumpay/status/{$ref}")
+        $this->withHeader('Authorization', 'Bearer ' . $ownerToken)
+            ->getJson("/api/nexumpay/status/{$ref}")
             ->assertStatus(200)
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 50);
 
@@ -479,7 +483,8 @@ class SubscriptionExpiryTest extends TestCase
             ])->assertStatus(200)
               ->assertJsonPath('amount', 300000);
 
-        $this->postJson('/api/nexumpay/simulate/' . $annualInit->json('client_ref'), ['action' => 'SUCCESS'])
+        $this->withHeader('Authorization', 'Bearer ' . $bizToken)
+            ->postJson('/api/nexumpay/simulate/' . $annualInit->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 385);
 
@@ -502,7 +507,8 @@ class SubscriptionExpiryTest extends TestCase
             ])->assertStatus(200)
               ->assertJsonPath('amount', 50000);
 
-        $this->postJson('/api/nexumpay/simulate/' . $switchInit->json('client_ref'), ['action' => 'SUCCESS'])
+        $this->withHeader('Authorization', 'Bearer ' . $switchToken)
+            ->postJson('/api/nexumpay/simulate/' . $switchInit->json('client_ref'), ['action' => 'SUCCESS'])
             ->assertStatus(200)
             ->assertJsonPath('transaction.tenant_subscription.subscription_plan', 'business_plus')
             ->assertJsonPath('transaction.tenant_subscription.remaining_days', 30);

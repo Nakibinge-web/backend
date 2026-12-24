@@ -87,7 +87,8 @@ class AppServiceProvider extends ServiceProvider
                 ->response($buildResponse('Too many contact form submissions.'));
         });
 
-        // Payment initiation & simulation endpoints (USSD / external gateway calls)
+        // Payment initiation & simulation endpoints (keyed strictly per authenticated user so
+        // concurrent payers sharing one office/mobile Wi-Fi IP never block each other)
         RateLimiter::for('payments-initiate', function (Request $request) use ($buildResponse) {
             $actor = $request->user()?->id ? 'user:' . $request->user()->id : 'ip:' . $request->ip();
             return Limit::perMinute(max(1, (int) config('ratelimit.payments_init_per_minute', 10)))
@@ -95,10 +96,13 @@ class AppServiceProvider extends ServiceProvider
                 ->response($buildResponse('Too many payment initiation requests.'));
         });
 
-        // Payment plans / config / status polling (supports 2.5s checkout polling)
+        // Payment plans / config / status polling (keyed per authenticated user + transaction reference
+        // so 10+ concurrent users on the same Wi-Fi IP never trigger shared-IP 429 collisions)
         RateLimiter::for('payments-status', function (Request $request) use ($buildResponse) {
+            $actor = $request->user()?->id ? 'user:' . $request->user()->id : 'ip:' . $request->ip();
+            $ref = strtolower(trim((string) ($request->route('reference') ?? $request->route('referenceId') ?? 'general')));
             return Limit::perMinute(max(1, (int) config('ratelimit.payments_status_per_minute', 60)))
-                ->by('payments-status:' . $request->ip())
+                ->by('payments-status:' . $actor . ':ref:' . sha1($ref))
                 ->response($buildResponse('Too many payment status checks.'));
         });
 

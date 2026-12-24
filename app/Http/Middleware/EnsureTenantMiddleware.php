@@ -41,7 +41,9 @@ class EnsureTenantMiddleware
         $allowedWhenExpired = $request->is('api/logout')
             || $request->is('api/users/me')
             || $request->is('api/settings')
-            || $request->is('api/settings/*');
+            || $request->is('api/settings/*')
+            || $request->is('api/nexumpay/*')
+            || $request->is('api/momo/*');
 
         if (!$allowedWhenExpired && !$user->hasRole('developer') && $tenant->isSubscriptionExpired()) {
             return response()->json(

@@ -44,30 +44,36 @@ Route::prefix('forgot-password')->middleware('throttle:auth-otp')->group(functio
 });
 
 // NexumPay Payment Gateway routes (Subscription & Mobile Money Collections)
+// All customer payment endpoints require an authenticated user session; only
+// server-to-server gateway callbacks (/webhook) remain public.
 Route::prefix('nexumpay')->group(function () {
-    Route::middleware('throttle:payments-status')->group(function () {
-        Route::get('/plans', [NexumPayController::class, 'plans']);
-        Route::get('/config-check', [NexumPayController::class, 'configCheck']);
-        Route::get('/status/{reference}', [NexumPayController::class, 'status']);
-    });
-    Route::middleware('throttle:payments-initiate')->group(function () {
-        Route::post('/initiate', [NexumPayController::class, 'initiate']);
-        Route::post('/fail/{reference}', [NexumPayController::class, 'markFailed']);
-        Route::post('/simulate/{reference}', [NexumPayController::class, 'simulate']);
+    Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
+        Route::middleware('throttle:payments-status')->group(function () {
+            Route::get('/plans', [NexumPayController::class, 'plans']);
+            Route::get('/config-check', [NexumPayController::class, 'configCheck']);
+            Route::get('/status/{reference}', [NexumPayController::class, 'status']);
+        });
+        Route::middleware('throttle:payments-initiate')->group(function () {
+            Route::post('/initiate', [NexumPayController::class, 'initiate']);
+            Route::post('/fail/{reference}', [NexumPayController::class, 'markFailed']);
+            Route::post('/simulate/{reference}', [NexumPayController::class, 'simulate']);
+        });
     });
     Route::post('/webhook', [NexumPayController::class, 'webhook'])
         ->middleware('throttle:payments-webhook');
 });
 
-// MTN MoMo Direct Payment Gateway routes
+// MTN MoMo Direct Payment Gateway routes (authenticated user actions; public gateway webhook)
 Route::prefix('momo')->group(function () {
-    Route::middleware('throttle:payments-status')->group(function () {
-        Route::get('/plans', [MomoPaymentController::class, 'plans']);
-        Route::get('/config-check', [MomoPaymentController::class, 'configCheck']);
-        Route::get('/status/{referenceId}', [MomoPaymentController::class, 'status']);
+    Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
+        Route::middleware('throttle:payments-status')->group(function () {
+            Route::get('/plans', [MomoPaymentController::class, 'plans']);
+            Route::get('/config-check', [MomoPaymentController::class, 'configCheck']);
+            Route::get('/status/{referenceId}', [MomoPaymentController::class, 'status']);
+        });
+        Route::post('/initiate', [MomoPaymentController::class, 'initiate'])
+            ->middleware('throttle:payments-initiate');
     });
-    Route::post('/initiate', [MomoPaymentController::class, 'initiate'])
-        ->middleware('throttle:payments-initiate');
     Route::post('/webhook', [MomoPaymentController::class, 'webhook'])
         ->middleware('throttle:payments-webhook');
 });

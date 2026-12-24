@@ -241,13 +241,15 @@ class RateLimitingTest extends TestCase
             ->assertStatus(429)
             ->assertJsonPath('code', 'TOO_MANY_REQUESTS');
 
-        // 3. Payment initiation endpoint limit
+        // 3. Payment initiation endpoint limit (authenticated user session)
         for ($i = 1; $i <= 2; $i++) {
-            $this->withServerVariables(['REMOTE_ADDR' => '192.168.50.11'])
+            $this->withHeader('Authorization', 'Bearer ' . $token)
+                ->withServerVariables(['REMOTE_ADDR' => '192.168.50.11'])
                 ->postJson('/api/nexumpay/initiate', [])
                 ->assertStatus(422);
         }
-        $this->withServerVariables(['REMOTE_ADDR' => '192.168.50.11'])
+        $this->withHeader('Authorization', 'Bearer ' . $token)
+            ->withServerVariables(['REMOTE_ADDR' => '192.168.50.11'])
             ->postJson('/api/nexumpay/initiate', [])
             ->assertStatus(429)
             ->assertJsonPath('code', 'TOO_MANY_REQUESTS');

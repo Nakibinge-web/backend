@@ -141,19 +141,25 @@ class MomoPaymentController extends Controller
         // In sandbox with EUR, normalize amount to a standard sandbox test amount (e.g., 10.00 EUR)
         $momoAmount = ($momoCurrency === 'EUR') ? 10.00 : $amountUgx;
 
-        // Generate unique UUID v4 for MTN X-Reference-Id
-        $referenceId = (string) Str::uuid();
-        $externalId = 'ORD-' . strtoupper(Str::random(8));
-
-        // Locate current user or tenant if authenticated via Sanctum
-        $user = auth('sanctum')->user();
-        $tenantId = $user?->tenant_id;
-
-        // If not authenticated, see if tenant exists by email
-        if (!$tenantId) {
-            $existingTenant = Tenant::where('email', $request->customer_email)->first();
-            $tenantId = $existingTenant?->id;
+        $user = $request->user();
+        if (!$user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Authentication is required to initiate a payment.',
+            ], 401);
         }
+
+        $tenantId = $user->tenant_id;
+        if (!$tenantId) {
+            return response()->json([
+                'success' => false,
+                'message' => 'No active business workspace associated with your account.',
+            ], 403);
+        }
+
+        // Generate cryptographically unique UUID v4 for MTN X-Reference-Id & external ID
+        $referenceId = (string) Str::uuid();
+        $externalId = 'ORD-' . now()->format('ymdHis') . strtoupper(bin2hex(random_bytes(4)));
 
         // Store transaction record as PENDING
         $transaction = MomoTransaction::create([
@@ -248,7 +254,7 @@ class MomoPaymentController extends Controller
     /**
      * Check transaction status by Reference ID.
      */
-    public function status(string $referenceId)
+    public function status(Request $request, string $referenceId)
     {
         $transaction = MomoTransaction::where('reference_id', $referenceId)->first();
 
@@ -257,6 +263,15 @@ class MomoPaymentController extends Controller
                 'success' => false,
                 'message' => 'Transaction reference not found.',
             ], 404);
+        }
+
+        $user = $request->user();
+        $isDev = $user && method_exists($user, 'hasRole') && $user->hasRole('developer');
+        if (!$user || (!$isDev && (int) $transaction->tenant_id !== (int) $user->tenant_id)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You are not authorized to access this payment transaction.',
+            ], 403);
         }
 
         // If already resolved, return stored result
