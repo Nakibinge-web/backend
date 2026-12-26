@@ -452,7 +452,7 @@ class SettingsController extends Controller
     public function servePublicMedia(string $path)
     {
         $clean = ltrim($path, '/');
-        if (str_contains($clean, '..') || !preg_match('/^(logos|signatures)\/[A-Za-z0-9._-]+$/', $clean)) {
+        if (str_contains($clean, '..') || !preg_match('/^(logos|signatures|products)\/[A-Za-z0-9._-]+$/', $clean)) {
             abort(404);
         }
 

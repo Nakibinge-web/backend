@@ -4,13 +4,20 @@ namespace App\Http\Controllers;
 
 use App\Models\Category;
 use App\Models\Product;
+use App\Models\ProductImage;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 class ProductController extends Controller
 {
+    private const IMAGE_OPTIMIZE_THRESHOLD_BYTES = 200 * 1024;
+    private const IMAGE_MAX_DIMENSION = 800;
     // ── SKU helpers ──────────────────────────────────────────────────────────
 
     /**
@@ -141,7 +148,7 @@ class ProductController extends Controller
             'products.*.manufacture_date' => 'nullable|date',
             'products.*.expiry_date'      => 'nullable|date',
             'images'                      => 'nullable|array',
-            'images.*'                    => 'nullable|image|max:2048',
+            'images.*'                    => 'nullable|image|max:5120',
         ]);
 
         $actor    = auth()->user();
@@ -176,10 +183,15 @@ class ProductController extends Controller
                         ? $data['sku']
                         : $this->nextSku($this->skuPrefix($data['name']), $tenantId);
 
-                    // Handle per-product image upload
+                    // Handle per-product image upload (disk + durable DB storage)
+                    $preparedImage = null;
                     $imagePath = null;
-                    if ($request->hasFile("images.$index")) {
-                        $imagePath = $request->file("images.$index")->store('products', 'public');
+                    if ($request->hasFile("images.$index") && $request->file("images.$index")->isValid()) {
+                        $preparedImage = $this->prepareUploadedProductImage($request->file("images.$index"));
+                        if ($preparedImage !== null) {
+                            $imagePath = $preparedImage['path'];
+                            $this->safePutPublicFile($imagePath, $preparedImage['bytes']);
+                        }
                     }
 
                     $barcode  = !empty($data['barcode']) ? $data['barcode'] : null;
@@ -206,6 +218,10 @@ class ProductController extends Controller
                         'expiry_date'      => $data['expiry_date']      ?? null,
                         'image_path'       => $imagePath,
                     ]);
+
+                    if ($preparedImage !== null) {
+                        $this->persistProductImageBlob($product->id, $preparedImage);
+                    }
 
                     $created[] = $product->load(['category', 'supplier']);
                 } catch (\Exception $e) {
@@ -254,7 +270,7 @@ class ProductController extends Controller
             'track_expiry'     => 'nullable|boolean',
             'manufacture_date' => 'nullable|date',
             'expiry_date'      => 'nullable|date|after_or_equal:manufacture_date',
-            'image'            => 'nullable|image|max:2048',
+            'image'            => 'nullable|image|max:5120',
         ]);
 
         $actor  = auth()->user();
@@ -276,10 +292,15 @@ class ProductController extends Controller
             $validated['category_id'] = $category->id;
         }
 
-        // Handle image upload
+        // Handle image upload (disk + durable DB storage)
+        $preparedImage = null;
         $imagePath = null;
-        if ($request->hasFile('image')) {
-            $imagePath = $request->file('image')->store('products', 'public');
+        if ($request->hasFile('image') && $request->file('image')->isValid()) {
+            $preparedImage = $this->prepareUploadedProductImage($request->file('image'));
+            if ($preparedImage !== null) {
+                $imagePath = $preparedImage['path'];
+                $this->safePutPublicFile($imagePath, $preparedImage['bytes']);
+            }
         }
 
         $barcode  = !empty($validated['barcode']) ? $validated['barcode'] : null;
@@ -306,6 +327,10 @@ class ProductController extends Controller
             'expiry_date'      => $validated['expiry_date'] ?? null,
             'image_path'       => $imagePath,
         ]);
+
+        if ($preparedImage !== null) {
+            $this->persistProductImageBlob($product->id, $preparedImage);
+        }
 
         return response()->json([
             'success' => true,
@@ -338,17 +363,25 @@ class ProductController extends Controller
             'track_expiry'     => 'nullable|boolean',
             'manufacture_date' => 'nullable|date',
             'expiry_date'      => 'nullable|date|after_or_equal:manufacture_date',
-            'image'            => 'nullable|image|max:2048',
+            'image'            => 'nullable|image|max:5120',
+            'remove_image'     => 'nullable|boolean',
         ]);
 
-        if ($request->hasFile('image')) {
-            if ($product->image_path) {
-                Storage::disk('public')->delete($product->image_path);
+        $preparedImage = null;
+        if ($request->boolean('remove_image')) {
+            $this->safeDeletePublicFile($product->image_path);
+            $validated['image_path'] = null;
+            $this->deleteProductImageBlob($product->id);
+        } elseif ($request->hasFile('image') && $request->file('image')->isValid()) {
+            $preparedImage = $this->prepareUploadedProductImage($request->file('image'));
+            if ($preparedImage !== null) {
+                $this->safeDeletePublicFile($product->image_path);
+                $this->safePutPublicFile($preparedImage['path'], $preparedImage['bytes']);
+                $validated['image_path'] = $preparedImage['path'];
             }
-            $validated['image_path'] = $request->file('image')->store('products', 'public');
         }
 
-        unset($validated['image']);
+        unset($validated['image'], $validated['remove_image']);
         if (array_key_exists('barcode', $validated)) {
             $validated['barcode'] = !empty($validated['barcode']) ? $validated['barcode'] : null;
         }
@@ -362,6 +395,10 @@ class ProductController extends Controller
             $validated['supplier_id'] = !empty($validated['supplier_id']) ? $validated['supplier_id'] : null;
         }
         $product->update($validated);
+        if ($preparedImage !== null) {
+            $this->persistProductImageBlob($product->id, $preparedImage);
+        }
+        $product->refresh();
 
         return response()->json([
             'success' => true,
@@ -372,9 +409,8 @@ class ProductController extends Controller
 
     public function destroy(Product $product): JsonResponse
     {
-        if ($product->image_path) {
-            Storage::disk('public')->delete($product->image_path);
-        }
+        $this->safeDeletePublicFile($product->image_path);
+        $this->deleteProductImageBlob($product->id);
         $product->delete();
         return response()->json(['success' => true, 'message' => 'Product deleted successfully']);
     }
@@ -386,5 +422,319 @@ class ProductController extends Controller
             ->get();
 
         return response()->json(['success' => true, 'data' => $products]);
+    }
+
+    /**
+     * Serve a product's uploaded image directly via the API.
+     * Uses local public disk when available and transparently falls back to durable DB storage
+     * so images always load across Railway container restarts, deploys, and without storage symlinks.
+     */
+    public function serveProductMedia(int $productId)
+    {
+        $product = Product::withoutGlobalScopes()->find($productId);
+        if (!$product) {
+            abort(404);
+        }
+
+        $path = $product->image_path;
+
+        if ($path && $this->isSafeRelativeStoragePath($path)) {
+            try {
+                if (Storage::disk('public')->exists($path)) {
+                    $bytes = Storage::disk('public')->get($path);
+                    if ($bytes !== null && $bytes !== '') {
+                        return response($bytes, 200, [
+                            'Content-Type'  => $this->guessMimeFromPath($path),
+                            'Cache-Control' => 'public, max-age=86400',
+                        ]);
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fall back to DB blob below
+            }
+        }
+
+        if ($this->hasProductImagesTable()) {
+            $blob = ProductImage::where('product_id', $product->id)->first();
+            if ($blob && !empty($blob->image_data)) {
+                $decoded = $this->decodeImageData($blob->image_data, $blob->mime_type);
+                if ($decoded !== null) {
+                    if ($path && $this->isSafeRelativeStoragePath($path)) {
+                        $this->safePutPublicFile($path, $decoded['bytes']);
+                    }
+
+                    return response($decoded['bytes'], 200, [
+                        'Content-Type'  => $decoded['mime'],
+                        'Cache-Control' => 'public, max-age=86400',
+                    ]);
+                }
+            }
+        }
+
+        abort(404);
+    }
+
+    private function prepareUploadedProductImage(UploadedFile $file): ?array
+    {
+        $rawBytes = @file_get_contents($file->getRealPath());
+        if ($rawBytes === false || $rawBytes === '') {
+            return null;
+        }
+
+        $mime = strtolower($file->getMimeType() ?: 'image/jpeg');
+        $ext = strtolower($file->getClientOriginalExtension() ?: $this->extFromMime($mime));
+        $optimized = $this->optimizeImageBytes($rawBytes, $mime, $ext);
+
+        return [
+            'path'  => 'products/' . Str::random(40) . '.' . $optimized['ext'],
+            'bytes' => $optimized['bytes'],
+            'mime'  => $optimized['mime'],
+            'ext'   => $optimized['ext'],
+        ];
+    }
+
+    private function persistProductImageBlob(int $productId, array $prepared): void
+    {
+        if (!$this->hasProductImagesTable()) {
+            return;
+        }
+
+        try {
+            ProductImage::updateOrCreate(
+                ['product_id' => $productId],
+                [
+                    'mime_type'  => $prepared['mime'],
+                    'image_data' => 'data:' . $prepared['mime'] . ';base64,' . base64_encode($prepared['bytes']),
+                ]
+            );
+        } catch (\Throwable $e) {
+            Log::warning('Failed to persist product image blob to DB', [
+                'product_id' => $productId,
+                'error'      => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function deleteProductImageBlob(int $productId): void
+    {
+        if (!$this->hasProductImagesTable()) {
+            return;
+        }
+
+        try {
+            ProductImage::where('product_id', $productId)->delete();
+        } catch (\Throwable $e) {
+            Log::warning('Failed to delete product image blob from DB', [
+                'product_id' => $productId,
+                'error'      => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function hasProductImagesTable(): bool
+    {
+        try {
+            return Schema::hasTable('product_images');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    private function isSafeRelativeStoragePath(?string $path): bool
+    {
+        if (!$path || !is_string($path)) {
+            return false;
+        }
+        $trimmed = trim($path);
+        if ($trimmed === '' || str_contains($trimmed, '..') || str_contains($trimmed, "\0")) {
+            return false;
+        }
+        if (filter_var($trimmed, FILTER_VALIDATE_URL) || str_starts_with($trimmed, 'data:')) {
+            return false;
+        }
+        return true;
+    }
+
+    private function safePutPublicFile(string $path, string $bytes): bool
+    {
+        try {
+            return (bool) Storage::disk('public')->put($path, $bytes);
+        } catch (\Throwable $e) {
+            Log::warning('Failed to write product image to public disk', [
+                'path'  => $path,
+                'error' => $e->getMessage(),
+            ]);
+            return false;
+        }
+    }
+
+    private function safeDeletePublicFile(?string $path): void
+    {
+        if (!$this->isSafeRelativeStoragePath($path)) {
+            return;
+        }
+
+        try {
+            if (Storage::disk('public')->exists($path)) {
+                Storage::disk('public')->delete($path);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Failed to delete old product image from public disk', [
+                'path'  => $path,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function decodeImageData(string $stored, ?string $fallbackMime = null): ?array
+    {
+        $trimmed = trim($stored);
+        $mime = $fallbackMime ?: 'image/jpeg';
+        $payload = $trimmed;
+
+        if (str_starts_with($trimmed, 'data:')) {
+            $commaPos = strpos($trimmed, ',');
+            if ($commaPos === false || $commaPos > 80) {
+                return null;
+            }
+            $header = substr($trimmed, 0, $commaPos);
+            if (preg_match('/^data:(image\/[a-z0-9.+-]+);base64$/i', $header, $matches)) {
+                $mime = strtolower($matches[1]);
+                if ($mime === 'image/jpg') {
+                    $mime = 'image/jpeg';
+                }
+            }
+            $payload = substr($trimmed, $commaPos + 1);
+        }
+
+        $clean = str_replace(["\r", "\n", "\t", ' '], '', $payload);
+        if ($clean === '') {
+            return null;
+        }
+
+        $bytes = base64_decode($clean, true);
+        if ($bytes === false || $bytes === '') {
+            return null;
+        }
+
+        return [
+            'mime'  => $mime,
+            'bytes' => $bytes,
+        ];
+    }
+
+    private function optimizeImageBytes(string $bytes, string $mime, string $ext): array
+    {
+        $normalizedMime = $mime === 'image/jpg' ? 'image/jpeg' : $mime;
+        $normalizedExt = $ext === 'jpeg' ? 'jpg' : $ext;
+
+        if (
+            $normalizedMime === 'image/svg+xml'
+            || strlen($bytes) <= self::IMAGE_OPTIMIZE_THRESHOLD_BYTES
+            || !function_exists('imagecreatefromstring')
+        ) {
+            return [
+                'bytes' => $bytes,
+                'mime'  => $normalizedMime,
+                'ext'   => $normalizedExt,
+            ];
+        }
+
+        try {
+            $info = @getimagesizefromstring($bytes);
+            if ($info === false || empty($info[0]) || empty($info[1])) {
+                return ['bytes' => $bytes, 'mime' => $normalizedMime, 'ext' => $normalizedExt];
+            }
+
+            [$origWidth, $origHeight] = $info;
+            if ($origWidth > 8000 || $origHeight > 8000) {
+                return ['bytes' => $bytes, 'mime' => $normalizedMime, 'ext' => $normalizedExt];
+            }
+
+            $src = @imagecreatefromstring($bytes);
+            if ($src === false) {
+                return ['bytes' => $bytes, 'mime' => $normalizedMime, 'ext' => $normalizedExt];
+            }
+
+            $scale = min(1.0, self::IMAGE_MAX_DIMENSION / max($origWidth, $origHeight));
+            $targetWidth = max(1, (int) round($origWidth * $scale));
+            $targetHeight = max(1, (int) round($origHeight * $scale));
+
+            $target = $src;
+            if ($scale < 1.0) {
+                $canvas = imagecreatetruecolor($targetWidth, $targetHeight);
+                if ($canvas !== false) {
+                    imagealphablending($canvas, false);
+                    imagesavealpha($canvas, true);
+                    $transparent = imagecolorallocatealpha($canvas, 0, 0, 0, 127);
+                    imagefilledrectangle($canvas, 0, 0, $targetWidth, $targetHeight, $transparent);
+                    imagecopyresampled($canvas, $src, 0, 0, 0, 0, $targetWidth, $targetHeight, $origWidth, $origHeight);
+                    $target = $canvas;
+                }
+            } else {
+                imagealphablending($target, false);
+                imagesavealpha($target, true);
+            }
+
+            $encoded = null;
+            $outMime = $normalizedMime;
+            $outExt = $normalizedExt;
+
+            ob_start();
+            if ($normalizedMime === 'image/jpeg') {
+                imagejpeg($target, null, 82);
+                $encoded = ob_get_clean();
+            } elseif ($normalizedMime === 'image/webp' && function_exists('imagewebp')) {
+                imagewebp($target, null, 82);
+                $encoded = ob_get_clean();
+            } else {
+                imagepng($target, null, 7);
+                $encoded = ob_get_clean();
+                $outMime = 'image/png';
+                $outExt = 'png';
+            }
+
+            unset($target, $src);
+
+            if (is_string($encoded) && $encoded !== '' && strlen($encoded) < strlen($bytes)) {
+                return [
+                    'bytes' => $encoded,
+                    'mime'  => $outMime,
+                    'ext'   => $outExt,
+                ];
+            }
+        } catch (\Throwable $e) {
+            if (ob_get_level() > 0) {
+                @ob_end_clean();
+            }
+        }
+
+        return [
+            'bytes' => $bytes,
+            'mime'  => $normalizedMime,
+            'ext'   => $normalizedExt,
+        ];
+    }
+
+    private function extFromMime(string $mime): string
+    {
+        return match (strtolower($mime)) {
+            'image/jpeg', 'image/jpg' => 'jpg',
+            'image/webp' => 'webp',
+            'image/gif' => 'gif',
+            'image/svg+xml' => 'svg',
+            default => 'png',
+        };
+    }
+
+    private function guessMimeFromPath(string $path): string
+    {
+        return match (strtolower(pathinfo($path, PATHINFO_EXTENSION))) {
+            'jpg', 'jpeg' => 'image/jpeg',
+            'webp' => 'image/webp',
+            'gif' => 'image/gif',
+            'svg' => 'image/svg+xml',
+            default => 'image/png',
+        };
     }
 }

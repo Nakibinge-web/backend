@@ -10,6 +10,7 @@ mkdir -p storage/framework/cache/data \
          storage/logs \
          storage/app/public/logos \
          storage/app/public/signatures \
+         storage/app/public/products \
          bootstrap/cache
 chown -R www-data:www-data storage bootstrap/cache
 

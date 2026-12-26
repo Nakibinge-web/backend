@@ -38,11 +38,45 @@ class Product extends Model
 
     protected $appends = ['image_url'];
 
-    // Computed full URL for the product image
+    // Computed full URL for the product image (HTTPS-safe API media route with DB blob fallback)
     public function getImageUrlAttribute(): ?string
     {
-        if (!$this->image_path) return null;
-        return Storage::disk('public')->url($this->image_path);
+        $path = $this->image_path;
+        if (!$path) {
+            return null;
+        }
+
+        if (filter_var($path, FILTER_VALIDATE_URL) || str_starts_with($path, 'data:image/')) {
+            return $path;
+        }
+
+        if ($this->id) {
+            $fingerprint = substr(md5((string) $path . '|' . ($this->updated_at?->getTimestamp() ?? '')), 0, 10);
+            $url = url("/api/media/products/{$this->id}?v={$fingerprint}");
+
+            $isHttps = false;
+            try {
+                $req = request();
+                $isHttps = $req->isSecure()
+                    || strtolower((string) $req->header('X-Forwarded-Proto')) === 'https'
+                    || str_starts_with((string) config('app.url'), 'https://');
+            } catch (\Throwable $e) {
+                $isHttps = str_starts_with((string) config('app.url'), 'https://');
+            }
+
+            if ($isHttps && str_starts_with($url, 'http://')) {
+                $url = 'https://' . substr($url, 7);
+            }
+
+            return $url;
+        }
+
+        return Storage::disk('public')->url($path);
+    }
+
+    public function storedImage()
+    {
+        return $this->hasOne(ProductImage::class);
     }
 
     // Relationships

@@ -28,12 +28,14 @@ Route::post('/register', [AuthController::class, 'register'])
 Route::post('/contact', [ContactController::class, 'submit'])
     ->middleware('throttle:contact');
 
-// Public tenant branding assets (logo & digital signature) — works without storage symlink & on ephemeral production hosts
+// Public tenant branding & product media assets — works without storage symlink & on ephemeral production hosts
 Route::middleware('throttle:media')->group(function () {
     Route::get('/media/tenants/{tenant}/{type}', [\App\Http\Controllers\SettingsController::class, 'serveTenantMedia'])
         ->whereIn('type', ['logo', 'signature']);
+    Route::get('/media/products/{productId}', [\App\Http\Controllers\ProductController::class, 'serveProductMedia'])
+        ->whereNumber('productId');
     Route::get('/media/public/{path}', [\App\Http\Controllers\SettingsController::class, 'servePublicMedia'])
-        ->where('path', '(logos|signatures)/[A-Za-z0-9._-]+');
+        ->where('path', '(logos|signatures|products)/[A-Za-z0-9._-]+');
 });
 
 // Owner Forgot Password (Multi-step OTP flow with Tenant Isolation)
