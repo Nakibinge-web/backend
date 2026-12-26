@@ -25,7 +25,7 @@ class BrandingAndInvoiceRemittanceTest extends TestCase
             'email'                   => 'shop_' . uniqid() . '@example.com',
             'phone'                   => '+256700111222',
             'address'                 => 'Kampala Road',
-            'subscription_plan'       => 'business',
+            'subscription_plan'       => 'business_plus',
             'subscription_status'     => 'active',
             'subscription_expires_at' => now()->addDays(30),
         ]);
@@ -210,5 +210,109 @@ class BrandingAndInvoiceRemittanceTest extends TestCase
             ->assertJsonPath('data.invoice.bank_name', 'Centenary Bank')
             ->assertJsonPath('data.invoice.account_number', '3100045678')
             ->assertJsonPath('data.invoice.mobile_money_number', '+256774123456');
+    }
+
+    public function test_updating_large_logo_drawn_signature_and_receipt_color_together_succeeds(): void
+    {
+        Storage::fake('public');
+        [$owner, $tenant] = $this->createTenantOwner();
+
+        // Seed a legacy/external logo_path to ensure Storage::exists/delete never crashes on non-local paths
+        $tenant->update(['logo_path' => 'https://example.com/old-logo.png']);
+
+        // Generate a real high-res PNG > 250KB (1200x900) to exercise GD resizing & zero-backtrack base64 parsing
+        if (function_exists('imagecreatetruecolor')) {
+            $img = imagecreatetruecolor(1200, 900);
+            for ($y = 0; $y < 900; $y += 3) {
+                $color = imagecolorallocate($img, ($y * 7) % 256, ($y * 13) % 256, ($y * 29) % 256);
+                imageline($img, 0, $y, 1199, $y, $color);
+                for ($x = 0; $x < 1200; $x += 17) {
+                    imagesetpixel($img, $x, $y, imagecolorallocate($img, ($x + $y) % 256, ($x * 3) % 256, ($y * 5) % 256));
+                }
+            }
+            ob_start();
+            imagepng($img, null, 0); // Uncompressed large PNG (~500KB - 1.5MB)
+            $largePngBytes = ob_get_clean();
+            unset($img);
+        } else {
+            $largePngBytes = base64_decode(self::TINY_PNG_BASE64, true);
+        }
+
+        $logoDataUri = 'data:image/png;base64,' . base64_encode($largePngBytes);
+        $sigDataUri = 'data:image/png;base64,' . self::TINY_PNG_BASE64;
+
+        $res = $this->actingAs($owner, 'sanctum')->postJson('/api/settings/business?tenant_id=' . $tenant->id, [
+            'name'          => 'Nakibinge Traders Ltd',
+            'email'         => $tenant->email,
+            'phone'         => '+256 708 909 900 / +256 772 123 456', // 35 chars (> old VARCHAR(20))
+            'contacts'      => [
+                ['type' => 'whatsapp', 'number' => '+256708909900'],
+                ['type' => 'mobile', 'number' => '   '], // blank UI row should be stripped cleanly
+            ],
+            'receipt_color' => 'classicBlue',
+            'logo'          => $logoDataUri,
+            'signature'     => $sigDataUri,
+        ]);
+
+        $res->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.name', 'Nakibinge Traders Ltd')
+            ->assertJsonPath('data.receipt_color', 'classicBlue')
+            ->assertJsonPath('data.phone', '+256 708 909 900 / +256 772 123 456')
+            ->assertJsonCount(1, 'data.contacts');
+
+        $this->assertNotEmpty($res->headers->get('X-Correlation-ID'));
+
+        $tenant->refresh();
+        $this->assertSame('classicBlue', $tenant->receipt_color);
+        $this->assertNotEmpty($tenant->logo_data);
+        $this->assertNotEmpty($tenant->signature_data);
+
+        // If GD was available and input was large, verify optimization shrunk the stored DB blob significantly
+        if (function_exists('imagecreatetruecolor') && strlen($largePngBytes) > 250 * 1024) {
+            $this->assertLessThan(strlen($logoDataUri), strlen($tenant->logo_data));
+        }
+
+        // Verify both logo and signature serve cleanly even without disk files
+        Storage::disk('public')->delete([$tenant->logo_path, $tenant->signature_path]);
+        $this->get("/api/media/tenants/{$tenant->id}/logo")->assertStatus(200);
+        $this->get("/api/media/tenants/{$tenant->id}/signature")->assertStatus(200);
+    }
+
+    public function test_null_receipt_color_defaults_safely_without_500(): void
+    {
+        [$owner, $tenant] = $this->createTenantOwner();
+
+        $res = $this->actingAs($owner, 'sanctum')->postJson('/api/settings/business?tenant_id=' . $tenant->id, [
+            'name'          => $tenant->name,
+            'receipt_color' => null,
+        ]);
+
+        $res->assertStatus(200)
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.receipt_color', 'rose');
+    }
+
+    public function test_telemetry_captures_real_exception_details_on_500_when_debug_is_false(): void
+    {
+        config(['app.debug' => false]);
+
+        \Illuminate\Support\Facades\Route::middleware(['api'])->get('/api/_test_telemetry_500', function () {
+            throw new \RuntimeException('Simulated DB column missing for data:image/png;base64,AAAA1234567890');
+        });
+
+        $response = $this->getJson('/api/_test_telemetry_500');
+        $response->assertStatus(500);
+
+        $correlationId = $response->headers->get('X-Correlation-ID');
+        $this->assertNotEmpty($correlationId);
+
+        $log = \App\Models\ApiRequestLog::where('correlation_id', $correlationId)->first();
+        $this->assertNotNull($log);
+        $this->assertSame(500, $log->status_code);
+        $this->assertSame('RuntimeException', $log->error_type);
+        $this->assertStringContainsString('Simulated DB column missing', (string) $log->error_message);
+        $this->assertStringContainsString('data:image/[REDACTED_BASE64]', (string) $log->error_message);
+        $this->assertStringNotContainsString('AAAA1234567890', (string) $log->error_message);
     }
 }

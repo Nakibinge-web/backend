@@ -26,6 +26,7 @@ class LogApiRequests
 
         try {
             $response = $next($request);
+            $response->headers->set('X-Correlation-ID', $correlationId);
             $this->captureTelemetry($request, $response, $startTime, $correlationId);
             return $response;
         } catch (\Throwable $e) {
@@ -69,12 +70,31 @@ class LogApiRequests
                     ? 'ServerError'
                     : ($statusCode === 429 ? 'RateLimitExceeded' : 'ClientError');
 
-                // Try to extract sanitized message from JSON response
-                $content = $response->getContent();
-                if ($content) {
-                    $decoded = json_decode($content, true);
-                    if (is_array($decoded) && isset($decoded['message'])) {
-                        $errorMessage = $this->sanitizeErrorMessage((string) $decoded['message']);
+                // Inspect underlying exception attached by Laravel's exception handler
+                // (essential in production with APP_DEBUG=false where JSON body only says "Server Error")
+                $responseException = (property_exists($response, 'exception') && $response->exception instanceof \Throwable)
+                    ? $response->exception
+                    : null;
+
+                if ($statusCode >= 500 && $responseException !== null) {
+                    $errorType = class_basename($responseException);
+                    $location = basename($responseException->getFile()) . ':' . $responseException->getLine();
+                    $rawExceptionMessage = trim((string) $responseException->getMessage());
+                    $errorMessage = $this->sanitizeErrorMessage(
+                        ($rawExceptionMessage !== '' ? $rawExceptionMessage : 'Unhandled server exception') . " [{$location}]"
+                    );
+
+                    \Illuminate\Support\Facades\Log::error(
+                        "[{$correlationId}] {$request->method()} {$endpoint} -> {$statusCode} {$errorType}: {$errorMessage}"
+                    );
+                } else {
+                    // Try to extract sanitized message from JSON response
+                    $content = $response->getContent();
+                    if ($content) {
+                        $decoded = json_decode($content, true);
+                        if (is_array($decoded) && isset($decoded['message'])) {
+                            $errorMessage = $this->sanitizeErrorMessage((string) $decoded['message']);
+                        }
                     }
                 }
             }
@@ -184,6 +204,9 @@ class LogApiRequests
 
         // Redact database credentials in connection strings
         $sanitized = preg_replace('/(mysql|postgres|sqlite|redis):\/\/[^@]+@/i', '$1://[REDACTED]@', $sanitized);
+
+        // Redact embedded base64 data URIs so SQL/error telemetry stays compact and readable
+        $sanitized = preg_replace('/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+\/=\s]+/i', 'data:image/[REDACTED_BASE64]', $sanitized);
 
         return Str::limit($sanitized, 500);
     }

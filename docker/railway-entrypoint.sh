@@ -8,7 +8,8 @@ mkdir -p storage/framework/cache/data \
          storage/framework/sessions \
          storage/framework/views \
          storage/logs \
-         storage/app/public \
+         storage/app/public/logos \
+         storage/app/public/signatures \
          bootstrap/cache
 chown -R www-data:www-data storage bootstrap/cache
 
@@ -25,6 +26,18 @@ case "$ROLE" in
     php artisan route:clear >/dev/null 2>&1 || true
     php artisan config:cache
     php artisan view:cache
+
+    # Ensure all pending database migrations are applied even if Railway skips preDeployCommand
+    MIGRATE_ATTEMPT=1
+    while [ "$MIGRATE_ATTEMPT" -le 3 ]; do
+      if php artisan migrate --force --no-interaction; then
+        break
+      fi
+      echo "Migration attempt ${MIGRATE_ATTEMPT} failed; retrying in 2s..." >&2
+      MIGRATE_ATTEMPT=$((MIGRATE_ATTEMPT + 1))
+      sleep 2
+    done
+
     chown -R www-data:www-data storage bootstrap/cache
 
     exec apache2-foreground
