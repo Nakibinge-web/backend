@@ -553,7 +553,27 @@ class SubscriptionService
             return null;
         }
 
-        $existing = TenantSubscription::where('tenant_id', $tenant->id)->first();
+        $existing = $tenant->relationLoaded('subscription')
+            ? $tenant->subscription
+            : TenantSubscription::where('tenant_id', $tenant->id)->first();
+
+        return $this->syncFromTenantWithContext($tenant, $existing, null, $billingCycle, $reason, $actor);
+    }
+
+    /**
+     * Internal sync helper that accepts preloaded subscription and payment metadata
+     * to avoid N+1 queries during batch synchronization.
+     *
+     * @param  array{billing_cycle: ?string, amount: ?float}|null  $preloadedPayment
+     */
+    protected function syncFromTenantWithContext(
+        Tenant $tenant,
+        ?TenantSubscription $existing,
+        ?array $preloadedPayment,
+        ?string $billingCycle = null,
+        ?string $reason = null,
+        ?User $actor = null
+    ): ?TenantSubscription {
         $resolvedPlan = self::normalizeToCorePlan($tenant->subscription_plan ?: $existing?->plan_name);
         $planDef = self::PLANS[$resolvedPlan] ?? self::PLANS['Free'];
 
@@ -569,12 +589,13 @@ class SubscriptionService
                 : ($resolvedPlan === 'Free' ? 'trialing' : 'active');
         }
 
-        $cycle = strtolower(trim((string) ($billingCycle ?: $this->inferBillingCycleFromPayments($tenant) ?: ($existing?->billing_cycle ?? 'monthly'))));
+        $inferredPayment = $preloadedPayment ?? $this->inferLatestSuccessfulPayment($tenant);
+        $cycle = strtolower(trim((string) ($billingCycle ?: ($inferredPayment['billing_cycle'] ?? null) ?: ($existing?->billing_cycle ?? 'monthly'))));
         if ($cycle === 'annual') {
             $cycle = 'yearly';
         }
 
-        $paidAmount = $this->inferAmountFromPayments($tenant);
+        $paidAmount = $inferredPayment['amount'] ?? null;
         $defaultPrice = $cycle === 'yearly'
             ? (float) ($planDef['annual_price'] ?? $planDef['price'] ?? 0)
             : (float) ($planDef['price'] ?? 0);
@@ -652,8 +673,9 @@ class SubscriptionService
     }
 
     /**
-     * Backfill or synchronize ALL tenants so every tenant is attached to one of the
-     * 4 platform plans (Free, Business, Business Plus, Business Max) with an expiry date.
+     * Backfill or synchronize only tenants that are missing or out-of-sync with their
+     * tenant_subscriptions record (1 indexed query when already synchronized, and batched
+     * payment lookups when backfill is needed).
      */
     public function syncMissingFromTenants(): void
     {
@@ -661,7 +683,39 @@ class SubscriptionService
             return;
         }
 
-        $tenants = Tenant::query()->with('subscription')->get();
+        $now = now();
+
+        $tenants = Tenant::query()
+            ->with('subscription')
+            ->where(function ($q) use ($now) {
+                $q->whereDoesntHave('subscription')
+                    ->orWhereNull('subscription_plan')
+                    ->orWhere('subscription_plan', '')
+                    ->orWhereRaw('LOWER(subscription_plan) IN (?, ?)', ['trial', 'starter'])
+                    ->orWhereNull('subscription_status')
+                    ->orWhere('subscription_status', '')
+                    ->orWhereRaw('LOWER(subscription_status) = ?', ['inactive'])
+                    ->orWhereNull('subscription_expires_at')
+                    ->orWhereHas('subscription', function ($sq) use ($now) {
+                        $sq->whereNull('expires_at')
+                            ->orWhereRaw('LOWER(plan_name) NOT IN (?, ?, ?, ?)', ['free', 'business', 'business plus', 'business max'])
+                            ->orWhereColumn('tenant_subscriptions.expires_at', '!=', 'tenants.subscription_expires_at')
+                            ->orWhereRaw("LOWER(REPLACE(COALESCE(tenants.subscription_plan, ''), '_', ' ')) != LOWER(COALESCE(tenant_subscriptions.plan_name, ''))")
+                            ->orWhere(function ($expQ) use ($now) {
+                                $expQ->whereNotNull('tenant_subscriptions.expires_at')
+                                    ->where('tenant_subscriptions.expires_at', '<=', $now)
+                                    ->where('tenant_subscriptions.status', '!=', 'expired');
+                            })
+                            ->orWhereRaw("LOWER(COALESCE(tenants.subscription_status, '')) != LOWER(COALESCE(tenant_subscriptions.status, '')) AND NOT (LOWER(COALESCE(tenants.subscription_status, '')) = 'trial' AND LOWER(COALESCE(tenant_subscriptions.status, '')) = 'trialing')");
+                    });
+            })
+            ->get();
+
+        if ($tenants->isEmpty()) {
+            return;
+        }
+
+        $tenantsToSync = [];
 
         foreach ($tenants as $tenant) {
             $sub = $tenant->subscription;
@@ -690,7 +744,6 @@ class SubscriptionService
             }
             if (!empty($tenantUpdates)) {
                 $tenant->update($tenantUpdates);
-                $tenant->refresh();
             }
 
             $expectedStatus = self::normalizeStatus($tenant->subscription_status, $tenant->subscription_expires_at);
@@ -703,68 +756,100 @@ class SubscriptionService
                 || $sub->status !== $expectedStatus
                 || ($tenantExpTs !== null && $tenantExpTs !== $subExpTs)
             ) {
-                $this->syncFromTenant($tenant);
+                $tenantsToSync[] = $tenant;
             }
         }
+
+        if (empty($tenantsToSync)) {
+            return;
+        }
+
+        // Batch-prefetch latest successful payments for all out-of-sync tenants in at most 2 queries
+        $tenantIds = array_map(fn (Tenant $t) => $t->id, $tenantsToSync);
+        $paymentsByTenant = $this->prefetchLatestSuccessfulPayments($tenantIds);
+
+        foreach ($tenantsToSync as $tenant) {
+            $preloadedPayment = $paymentsByTenant[$tenant->id] ?? ['billing_cycle' => null, 'amount' => null];
+            $this->syncFromTenantWithContext($tenant, $tenant->subscription, $preloadedPayment);
+        }
+    }
+
+    /**
+     * Batch-prefetch latest successful payment metadata (billing_cycle, amount) per tenant.
+     *
+     * @param  list<int>  $tenantIds
+     * @return array<int, array{billing_cycle: ?string, amount: ?float}>
+     */
+    protected function prefetchLatestSuccessfulPayments(array $tenantIds): array
+    {
+        $result = [];
+        if (empty($tenantIds)) {
+            return $result;
+        }
+
+        try {
+            if (Schema::hasTable('nexumpay_transactions')) {
+                $rows = DB::table('nexumpay_transactions')
+                    ->whereIn('tenant_id', $tenantIds)
+                    ->where('status', 'SUCCESSFUL')
+                    ->orderByDesc('id')
+                    ->get(['tenant_id', 'billing_cycle', 'amount']);
+
+                foreach ($rows as $row) {
+                    $tid = (int) $row->tenant_id;
+                    if (!isset($result[$tid])) {
+                        $result[$tid] = [
+                            'billing_cycle' => $row->billing_cycle ? (string) $row->billing_cycle : null,
+                            'amount'        => $row->amount !== null ? (float) $row->amount : null,
+                        ];
+                    }
+                }
+            }
+
+            $missingIds = array_values(array_diff($tenantIds, array_keys($result)));
+            if (!empty($missingIds) && Schema::hasTable('momo_transactions')) {
+                $rows = DB::table('momo_transactions')
+                    ->whereIn('tenant_id', $missingIds)
+                    ->where('status', 'SUCCESSFUL')
+                    ->orderByDesc('id')
+                    ->get(['tenant_id', 'billing_cycle', 'amount']);
+
+                foreach ($rows as $row) {
+                    $tid = (int) $row->tenant_id;
+                    if (!isset($result[$tid])) {
+                        $result[$tid] = [
+                            'billing_cycle' => $row->billing_cycle ? (string) $row->billing_cycle : null,
+                            'amount'        => $row->amount !== null ? (float) $row->amount : null,
+                        ];
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // Optional payment tables
+        }
+
+        return $result;
+    }
+
+    /**
+     * Fetch the latest successful payment's billing_cycle and amount in a single lookup.
+     *
+     * @return array{billing_cycle: ?string, amount: ?float}
+     */
+    protected function inferLatestSuccessfulPayment(Tenant $tenant): array
+    {
+        $prefetched = $this->prefetchLatestSuccessfulPayments([(int) $tenant->id]);
+
+        return $prefetched[(int) $tenant->id] ?? ['billing_cycle' => null, 'amount' => null];
     }
 
     protected function inferBillingCycleFromPayments(Tenant $tenant): ?string
     {
-        try {
-            if (Schema::hasTable('nexumpay_transactions')) {
-                $tx = DB::table('nexumpay_transactions')
-                    ->where('tenant_id', $tenant->id)
-                    ->where('status', 'SUCCESSFUL')
-                    ->orderByDesc('id')
-                    ->value('billing_cycle');
-                if ($tx) {
-                    return (string) $tx;
-                }
-            }
-            if (Schema::hasTable('momo_transactions')) {
-                $tx = DB::table('momo_transactions')
-                    ->where('tenant_id', $tenant->id)
-                    ->where('status', 'SUCCESSFUL')
-                    ->orderByDesc('id')
-                    ->value('billing_cycle');
-                if ($tx) {
-                    return (string) $tx;
-                }
-            }
-        } catch (\Throwable $e) {
-            // Optional payment tables
-        }
-
-        return null;
+        return $this->inferLatestSuccessfulPayment($tenant)['billing_cycle'];
     }
 
     protected function inferAmountFromPayments(Tenant $tenant): ?float
     {
-        try {
-            if (Schema::hasTable('nexumpay_transactions')) {
-                $amt = DB::table('nexumpay_transactions')
-                    ->where('tenant_id', $tenant->id)
-                    ->where('status', 'SUCCESSFUL')
-                    ->orderByDesc('id')
-                    ->value('amount');
-                if ($amt !== null) {
-                    return (float) $amt;
-                }
-            }
-            if (Schema::hasTable('momo_transactions')) {
-                $amt = DB::table('momo_transactions')
-                    ->where('tenant_id', $tenant->id)
-                    ->where('status', 'SUCCESSFUL')
-                    ->orderByDesc('id')
-                    ->value('amount');
-                if ($amt !== null) {
-                    return (float) $amt;
-                }
-            }
-        } catch (\Throwable $e) {
-            // Optional payment tables
-        }
-
-        return null;
+        return $this->inferLatestSuccessfulPayment($tenant)['amount'];
     }
 }

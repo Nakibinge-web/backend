@@ -40,23 +40,69 @@ class ProductController extends Controller
     }
 
     /**
-     * Find the next available sequential SKU for the given prefix and tenant.
+     * Prefetch all existing SKUs matching any of the given prefixes in a single query.
+     *
+     * @param  list<string>  $prefixes
+     * @return array<string, true>  Lowercased SKU => true
+     */
+    private function prefetchUsedSkus(array $prefixes, int $tenantId, ?int $excludeProductId = null): array
+    {
+        $uniquePrefixes = array_values(array_unique(array_filter($prefixes, fn ($p) => $p !== '')));
+        if (empty($uniquePrefixes)) {
+            return [];
+        }
+
+        $query = Product::where('tenant_id', $tenantId)
+            ->where(function ($q) use ($uniquePrefixes) {
+                foreach ($uniquePrefixes as $prefix) {
+                    $q->orWhere('sku', 'like', $prefix . '-%');
+                }
+            });
+
+        if ($excludeProductId) {
+            $query->where('id', '!=', $excludeProductId);
+        }
+
+        $used = [];
+        foreach ($query->pluck('sku') as $existingSku) {
+            if ($existingSku !== null && $existingSku !== '') {
+                $used[strtolower((string) $existingSku)] = true;
+            }
+        }
+
+        return $used;
+    }
+
+    /**
+     * Allocate the next sequential SKU for $prefix from a preloaded SKU set (O(1) DB queries).
+     *
+     * @param  array<string, true>  $usedSkus
+     */
+    private function allocateNextSkuFromMap(string $prefix, array &$usedSkus): string
+    {
+        for ($n = 1; $n <= 9999; $n++) {
+            $candidate = $prefix . '-' . str_pad((string) $n, 3, '0', STR_PAD_LEFT);
+            $key = strtolower($candidate);
+            if (!isset($usedSkus[$key])) {
+                $usedSkus[$key] = true;
+                return $candidate;
+            }
+        }
+
+        $fallback = $prefix . '-' . uniqid();
+        $usedSkus[strtolower($fallback)] = true;
+        return $fallback;
+    }
+
+    /**
+     * Find the next available sequential SKU for the given prefix and tenant in a single query.
      * Returns e.g. "Ap-001", "Ap-002", …
      */
     private function nextSku(string $prefix, int $tenantId, ?int $excludeProductId = null): string
     {
-        for ($n = 1; $n <= 9999; $n++) {
-            $candidate = $prefix . '-' . str_pad($n, 3, '0', STR_PAD_LEFT);
-            $query = Product::where('tenant_id', $tenantId)->where('sku', $candidate);
-            if ($excludeProductId) {
-                $query->where('id', '!=', $excludeProductId);
-            }
-            if (!$query->exists()) {
-                return $candidate;
-            }
-        }
-        // Fallback (should never happen in practice)
-        return $prefix . '-' . uniqid();
+        $usedSkus = $this->prefetchUsedSkus([$prefix], $tenantId, $excludeProductId);
+
+        return $this->allocateNextSkuFromMap($prefix, $usedSkus);
     }
 
     // ── API: generate SKU preview ────────────────────────────────────────────
@@ -164,24 +210,61 @@ class ProductController extends Controller
             ], 403);
         }
 
-        $created  = [];
-        $errors   = [];
+        $created    = [];
+        $createdIds = [];
+        $errors     = [];
 
-        \DB::transaction(function () use ($request, $tenantId, &$created, &$errors) {
-            foreach ($request->input('products') as $index => $data) {
+        \DB::transaction(function () use ($request, $tenantId, &$created, &$createdIds, &$errors) {
+            $incomingProducts = $request->input('products', []);
+
+            // Batch-prefetch existing categories referenced by new_category in 1 query
+            $newCategoryNames = collect($incomingProducts)
+                ->filter(fn ($d) => empty($d['category_id']) && !empty($d['new_category']))
+                ->map(fn ($d) => trim((string) $d['new_category']))
+                ->filter(fn ($n) => $n !== '')
+                ->unique()
+                ->values()
+                ->all();
+
+            $categoriesByName = !empty($newCategoryNames)
+                ? Category::where('tenant_id', $tenantId)
+                    ->whereIn('name', $newCategoryNames)
+                    ->get()
+                    ->keyBy('name')
+                : collect();
+
+            // Batch-prefetch all existing SKUs for prefixes needed in this request in 1 query
+            $neededPrefixes = collect($incomingProducts)
+                ->filter(fn ($d) => empty($d['sku']))
+                ->map(fn ($d) => $this->skuPrefix((string) ($d['name'] ?? '')))
+                ->unique()
+                ->values()
+                ->all();
+
+            $usedSkus = $this->prefetchUsedSkus($neededPrefixes, $tenantId);
+
+            foreach ($incomingProducts as $index => $data) {
                 try {
-                    // Resolve category
+                    // Resolve category from preloaded map (creating only if missing)
                     $categoryId = $data['category_id'] ?? null;
                     if (empty($categoryId) && !empty($data['new_category'])) {
-                        $cat        = Category::firstOrCreate(
-                            ['name' => trim($data['new_category']), 'tenant_id' => $tenantId]
-                        );
+                        $catName = trim((string) $data['new_category']);
+                        $cat = $categoriesByName->get($catName);
+                        if (!$cat) {
+                            $cat = Category::firstOrCreate(
+                                ['name' => $catName, 'tenant_id' => $tenantId]
+                            );
+                            $categoriesByName->put($catName, $cat);
+                        }
                         $categoryId = $cat->id;
                     }
 
-                    $sku = !empty($data['sku'])
-                        ? $data['sku']
-                        : $this->nextSku($this->skuPrefix($data['name']), $tenantId);
+                    if (!empty($data['sku'])) {
+                        $sku = $data['sku'];
+                        $usedSkus[strtolower((string) $sku)] = true;
+                    } else {
+                        $sku = $this->allocateNextSkuFromMap($this->skuPrefix((string) $data['name']), $usedSkus);
+                    }
 
                     // Handle per-product image upload (disk + durable DB storage)
                     $preparedImage = null;
@@ -223,7 +306,7 @@ class ProductController extends Controller
                         $this->persistProductImageBlob($product->id, $preparedImage);
                     }
 
-                    $created[] = $product->load(['category', 'supplier']);
+                    $createdIds[] = $product->id;
                 } catch (\Exception $e) {
                     $errors[] = ['index' => $index, 'name' => $data['name'] ?? "Product #$index", 'error' => $e->getMessage()];
                 }
@@ -232,6 +315,20 @@ class ProductController extends Controller
             // Roll back everything if any product failed
             if (!empty($errors)) {
                 throw new \Exception('One or more products failed to save.');
+            }
+
+            // Eager-load relations for all created products in a single batched query
+            if (!empty($createdIds)) {
+                $loadedById = Product::with(['category', 'supplier'])
+                    ->whereIn('id', $createdIds)
+                    ->get()
+                    ->keyBy('id');
+
+                foreach ($createdIds as $id) {
+                    if ($loadedById->has($id)) {
+                        $created[] = $loadedById->get($id);
+                    }
+                }
             }
         });
 

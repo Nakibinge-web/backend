@@ -97,6 +97,9 @@ class SaleController extends Controller
                 $taxAmount      = $validated['tax_amount'] ?? 0;
                 $finalTotal     = max(0, $totalAmount - $discountAmount + $taxAmount);
 
+                $now = now();
+                $nowDate = $now->toDateString();
+
                 $sale = Sale::create([
                     'user_id'         => $user->id,
                     'customer_id'     => $customerId,
@@ -106,37 +109,67 @@ class SaleController extends Controller
                     'total_amount'    => $finalTotal,
                     'payment_method'  => $validated['payment_method'],
                     'notes'           => $validated['notes'] ?? null,
-                    'sale_date'       => now(),
+                    'sale_date'       => $now,
                 ]);
 
+                // Prefetch and row-lock all distinct products in ascending ID order (1 query, prevents deadlocks)
+                $productIds = collect($validated['items'])
+                    ->pluck('product_id')
+                    ->unique()
+                    ->sort()
+                    ->values()
+                    ->all();
+
+                $products = Product::whereIn('id', $productIds)
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                $saleItemRows = [];
+                $stockMovementRows = [];
+
                 foreach ($validated['items'] as $item) {
-                    // findOrFail scoped by tenant via BelongsToTenant global scope with row lock
-                    $product = Product::lockForUpdate()->findOrFail($item['product_id']);
+                    $product = $products->get($item['product_id']);
+                    if (!$product) {
+                        throw new \Exception("Product ID {$item['product_id']} was not found or does not belong to this tenant.");
+                    }
 
                     if ($product->stock < $item['quantity']) {
                         throw new \Exception("Insufficient stock for \"{$product->name}\". Available: {$product->stock}, requested: {$item['quantity']}.");
                     }
 
-                    SaleItem::create([
+                    $saleItemRows[] = [
+                        'tenant_id'  => $user->tenant_id,
                         'sale_id'    => $sale->id,
                         'product_id' => $item['product_id'],
                         'quantity'   => $item['quantity'],
                         'price'      => $item['price'],
                         'cost_price' => $product->cost_price,
                         'subtotal'   => $item['quantity'] * $item['price'],
-                    ]);
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
 
                     $product->decrement('stock', $item['quantity']);
 
-                    StockMovement::create([
+                    $stockMovementRows[] = [
                         'tenant_id'      => $user->tenant_id,
                         'product_id'     => $item['product_id'],
                         'type'           => 'OUT',
                         'quantity'       => $item['quantity'],
                         'reference_id'   => $sale->id,
                         'reference_type' => 'sale',
-                        'date'           => now(),
-                    ]);
+                        'date'           => $nowDate,
+                        'created_at'     => $now,
+                        'updated_at'     => $now,
+                    ];
+                }
+
+                if (!empty($saleItemRows)) {
+                    SaleItem::insert($saleItemRows);
+                }
+                if (!empty($stockMovementRows)) {
+                    StockMovement::insert($stockMovementRows);
                 }
 
                 $sale->load(['user:id,name,email', 'customer:id,name,phone,email', 'saleItems.product:id,name,price,cost_price', 'tenant']);
@@ -312,6 +345,10 @@ class SaleController extends Controller
                 }
 
                 $createdSales = [];
+                $saleItemRows = [];
+                $stockMovementRows = [];
+                $now = now();
+                $nowDate = $now->toDateString();
 
                 foreach ($validated['sales'] as $saleIndex => $saleData) {
                     $saleNum = $saleIndex + 1;
@@ -344,7 +381,7 @@ class SaleController extends Controller
                         'total_amount'    => $finalTotal,
                         'payment_method'  => $saleData['payment_method'],
                         'notes'           => $saleData['notes'] ?? null,
-                        'sale_date'       => now(),
+                        'sale_date'       => $now,
                     ]);
 
                     foreach ($saleData['items'] as $item) {
@@ -354,30 +391,42 @@ class SaleController extends Controller
                             throw new \Exception("Sale #{$saleNum}: Insufficient stock for \"{$product->name}\". Available: {$product->stock}, requested: {$item['quantity']}.");
                         }
 
-                        SaleItem::create([
+                        $saleItemRows[] = [
+                            'tenant_id'  => $tenantId,
                             'sale_id'    => $sale->id,
                             'product_id' => $item['product_id'],
                             'quantity'   => $item['quantity'],
                             'price'      => $item['price'],
                             'cost_price' => $product->cost_price,
                             'subtotal'   => $item['quantity'] * $item['price'],
-                        ]);
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ];
 
                         // Decrement stock in database and in-memory model (decrement() updates both)
                         $product->decrement('stock', $item['quantity']);
 
-                        StockMovement::create([
+                        $stockMovementRows[] = [
                             'tenant_id'      => $tenantId,
                             'product_id'     => $item['product_id'],
                             'type'           => 'OUT',
                             'quantity'       => $item['quantity'],
                             'reference_id'   => $sale->id,
                             'reference_type' => 'sale',
-                            'date'           => now(),
-                        ]);
+                            'date'           => $nowDate,
+                            'created_at'     => $now,
+                            'updated_at'     => $now,
+                        ];
                     }
 
                     $createdSales[] = $sale;
+                }
+
+                if (!empty($saleItemRows)) {
+                    SaleItem::insert($saleItemRows);
+                }
+                if (!empty($stockMovementRows)) {
+                    StockMovement::insert($stockMovementRows);
                 }
 
                 // Eager-load relations for all created sales in one batch
@@ -524,48 +573,86 @@ class SaleController extends Controller
 
                 // ── Item replacement ─────────────────────────────────────
                 if (!empty($validated['items'])) {
+                    $sale->load('saleItems');
+                    $now = now();
+                    $nowDate = $now->toDateString();
+                    $tenantId = Auth::user()->tenant_id;
+
+                    // Prefetch and row-lock all old + new products in 1 query in ascending ID order
+                    $allProductIds = $sale->saleItems->pluck('product_id')
+                        ->merge(collect($validated['items'])->pluck('product_id'))
+                        ->filter()
+                        ->unique()
+                        ->sort()
+                        ->values()
+                        ->all();
+
+                    $products = !empty($allProductIds)
+                        ? Product::whereIn('id', $allProductIds)->lockForUpdate()->get()->keyBy('id')
+                        : collect();
+
+                    $stockMovementRows = [];
+                    $saleItemRows = [];
+
                     // Restore stock for old items
                     foreach ($sale->saleItems as $oldItem) {
-                        $product = Product::find($oldItem->product_id);
+                        $product = $products->get($oldItem->product_id);
                         if ($product) {
                             $product->increment('stock', $oldItem->quantity);
-                            StockMovement::create([
-                                'tenant_id'      => Auth::user()->tenant_id,
+                            $stockMovementRows[] = [
+                                'tenant_id'      => $tenantId,
                                 'product_id'     => $oldItem->product_id,
                                 'type'           => 'IN',
                                 'quantity'       => $oldItem->quantity,
                                 'reference_id'   => $sale->id,
                                 'reference_type' => 'sale',
-                                'date'           => now(),
-                            ]);
+                                'date'           => $nowDate,
+                                'created_at'     => $now,
+                                'updated_at'     => $now,
+                            ];
                         }
                     }
                     $sale->saleItems()->delete();
 
                     // Create new items and deduct stock
                     foreach ($validated['items'] as $item) {
-                        $product = Product::findOrFail($item['product_id']);
+                        $product = $products->get($item['product_id']);
+                        if (!$product) {
+                            throw new \Exception("Product ID {$item['product_id']} was not found or does not belong to this tenant.");
+                        }
                         if ($product->stock < $item['quantity']) {
                             throw new \Exception("Insufficient stock for \"{$product->name}\". Available: {$product->stock}, requested: {$item['quantity']}.");
                         }
-                        SaleItem::create([
+                        $saleItemRows[] = [
+                            'tenant_id'  => $tenantId,
                             'sale_id'    => $sale->id,
                             'product_id' => $item['product_id'],
                             'quantity'   => $item['quantity'],
                             'price'      => $item['price'],
                             'cost_price' => $product->cost_price,
                             'subtotal'   => $item['quantity'] * $item['price'],
-                        ]);
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ];
                         $product->decrement('stock', $item['quantity']);
-                        StockMovement::create([
-                            'tenant_id'      => Auth::user()->tenant_id,
+                        $stockMovementRows[] = [
+                            'tenant_id'      => $tenantId,
                             'product_id'     => $item['product_id'],
                             'type'           => 'OUT',
                             'quantity'       => $item['quantity'],
                             'reference_id'   => $sale->id,
                             'reference_type' => 'sale',
-                            'date'           => now(),
-                        ]);
+                            'date'           => $nowDate,
+                            'created_at'     => $now,
+                            'updated_at'     => $now,
+                        ];
+                    }
+
+                    if (!empty($saleItemRows)) {
+                        SaleItem::insert($saleItemRows);
+                    }
+                    if (!empty($stockMovementRows)) {
+                        StockMovement::insert($stockMovementRows);
                     }
                 }
 
@@ -617,22 +704,46 @@ class SaleController extends Controller
 
         try {
             DB::transaction(function () use ($sale) {
+                $sale->load('saleItems');
+                $now = now();
+                $nowDate = $now->toDateString();
+
+                $productIds = $sale->saleItems
+                    ->pluck('product_id')
+                    ->filter()
+                    ->unique()
+                    ->sort()
+                    ->values()
+                    ->all();
+
+                $products = !empty($productIds)
+                    ? Product::whereIn('id', $productIds)->lockForUpdate()->get()->keyBy('id')
+                    : collect();
+
+                $stockMovementRows = [];
+
                 // Restore stock for each sold item before deleting
                 foreach ($sale->saleItems as $item) {
-                    $product = Product::find($item->product_id);
+                    $product = $products->get($item->product_id);
                     if ($product) {
                         $product->increment('stock', $item->quantity);
 
-                        StockMovement::create([
+                        $stockMovementRows[] = [
                             'tenant_id'      => $sale->tenant_id,
                             'product_id'     => $item->product_id,
                             'type'           => 'IN',
                             'quantity'       => $item->quantity,
                             'reference_id'   => $sale->id,
                             'reference_type' => 'sale',
-                            'date'           => now(),
-                        ]);
+                            'date'           => $nowDate,
+                            'created_at'     => $now,
+                            'updated_at'     => $now,
+                        ];
                     }
+                }
+
+                if (!empty($stockMovementRows)) {
+                    StockMovement::insert($stockMovementRows);
                 }
 
                 $sale->saleItems()->delete();

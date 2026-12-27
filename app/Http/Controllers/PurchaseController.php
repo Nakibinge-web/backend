@@ -33,18 +33,65 @@ class PurchaseController extends Controller
     }
 
     /**
-     * Find the next available sequential SKU for the given prefix and tenant.
+     * Prefetch all existing SKUs matching any of the given prefixes in a single query.
+     *
+     * @param  list<string>  $prefixes
+     * @return array<string, true>
      */
-    private function nextSku(string $prefix, int $tenantId): string
+    private function prefetchUsedSkus(array $prefixes, int $tenantId): array
+    {
+        $uniquePrefixes = array_values(array_unique(array_filter($prefixes, fn ($p) => $p !== '')));
+        if (empty($uniquePrefixes)) {
+            return [];
+        }
+
+        $used = [];
+        $skus = Product::where('tenant_id', $tenantId)
+            ->where(function ($q) use ($uniquePrefixes) {
+                foreach ($uniquePrefixes as $prefix) {
+                    $q->orWhere('sku', 'like', $prefix . '-%');
+                }
+            })
+            ->pluck('sku');
+
+        foreach ($skus as $existingSku) {
+            if ($existingSku !== null && $existingSku !== '') {
+                $used[strtolower((string) $existingSku)] = true;
+            }
+        }
+
+        return $used;
+    }
+
+    /**
+     * Allocate the next sequential SKU for $prefix from a preloaded SKU set (O(1) DB queries).
+     *
+     * @param  array<string, true>  $usedSkus
+     */
+    private function allocateNextSkuFromMap(string $prefix, array &$usedSkus): string
     {
         for ($n = 1; $n <= 9999; $n++) {
-            $candidate = $prefix . '-' . str_pad($n, 3, '0', STR_PAD_LEFT);
-            if (!Product::where('tenant_id', $tenantId)->where('sku', $candidate)->exists()) {
+            $candidate = $prefix . '-' . str_pad((string) $n, 3, '0', STR_PAD_LEFT);
+            $key = strtolower($candidate);
+            if (!isset($usedSkus[$key])) {
+                $usedSkus[$key] = true;
                 return $candidate;
             }
         }
 
-        return $prefix . '-' . uniqid();
+        $fallback = $prefix . '-' . uniqid();
+        $usedSkus[strtolower($fallback)] = true;
+        return $fallback;
+    }
+
+    /**
+     * Find the next available sequential SKU for the given prefix and tenant in a single query.
+     */
+    private function nextSku(string $prefix, int $tenantId): string
+    {
+        $usedSkus = $this->prefetchUsedSkus([$prefix], $tenantId);
+
+        return $this->allocateNextSkuFromMap($prefix, $usedSkus);
     }
 
     public function index(): JsonResponse
@@ -120,6 +167,33 @@ class PurchaseController extends Controller
         return DB::transaction(function () use ($request, $items, $supplierId, $tenantId) {
             $createdProductIds      = [];
             $newlyCreatedCategories = [];
+            $now                    = now();
+            $nowDate                = $now->toDateString();
+
+            // Batch-prefetch existing categories and SKUs needed by new products (at most 2 queries)
+            $newCategoryNames = collect($items)
+                ->filter(fn ($it) => empty($it['product_id']) && !empty($it['new_product']) && empty($it['new_product']['category_id']) && !empty($it['new_product']['new_category']))
+                ->map(fn ($it) => trim((string) $it['new_product']['new_category']))
+                ->filter(fn ($n) => $n !== '')
+                ->unique()
+                ->values()
+                ->all();
+
+            $categoriesByName = !empty($newCategoryNames)
+                ? Category::where('tenant_id', $tenantId)
+                    ->whereIn('name', $newCategoryNames)
+                    ->get()
+                    ->keyBy('name')
+                : collect();
+
+            $neededPrefixes = collect($items)
+                ->filter(fn ($it) => empty($it['product_id']) && !empty($it['new_product']) && (empty($it['new_product']['sku']) || trim((string) $it['new_product']['sku']) === ''))
+                ->map(fn ($it) => $this->skuPrefix((string) $it['new_product']['name']))
+                ->unique()
+                ->values()
+                ->all();
+
+            $usedSkus = $this->prefetchUsedSkus($neededPrefixes, $tenantId);
 
             // Resolve product IDs — create new products where needed
             foreach ($items as $index => &$item) {
@@ -130,9 +204,13 @@ class PurchaseController extends Controller
                     $categoryId = !empty($np['category_id']) ? $np['category_id'] : null;
                     $newCatName = isset($np['new_category']) ? trim((string) $np['new_category']) : '';
                     if (empty($categoryId) && $newCatName !== '') {
-                        $category = Category::firstOrCreate(
-                            ['name' => $newCatName, 'tenant_id' => $tenantId]
-                        );
+                        $category = $categoriesByName->get($newCatName);
+                        if (!$category) {
+                            $category = Category::firstOrCreate(
+                                ['name' => $newCatName, 'tenant_id' => $tenantId]
+                            );
+                            $categoriesByName->put($newCatName, $category);
+                        }
                         $categoryId = $category->id;
                         $newlyCreatedCategories[$category->id] = $category;
                     }
@@ -142,9 +220,12 @@ class PurchaseController extends Controller
                         $imagePath = $request->file("images.$index")->store('products', 'public');
                     }
 
-                    $sku = !empty($np['sku']) && trim((string) $np['sku']) !== ''
-                        ? trim((string) $np['sku'])
-                        : $this->nextSku($this->skuPrefix((string) $np['name']), $tenantId);
+                    if (!empty($np['sku']) && trim((string) $np['sku']) !== '') {
+                        $sku = trim((string) $np['sku']);
+                        $usedSkus[strtolower($sku)] = true;
+                    } else {
+                        $sku = $this->allocateNextSkuFromMap($this->skuPrefix((string) $np['name']), $usedSkus);
+                    }
 
                     $barcode     = isset($np['barcode']) && trim((string) $np['barcode']) !== '' ? trim((string) $np['barcode']) : null;
                     $qrCode      = isset($np['qr_code']) && trim((string) $np['qr_code']) !== '' ? trim((string) $np['qr_code']) : null;
@@ -182,28 +263,61 @@ class PurchaseController extends Controller
             $purchase = Purchase::create([
                 'supplier_id'   => $supplierId,
                 'total_amount'  => $totalAmount,
-                'purchase_date' => now(),
+                'purchase_date' => $now,
             ]);
 
+            // Prefetch and row-lock all referenced products in 1 query in ascending ID order
+            $allProductIds = collect($items)
+                ->pluck('product_id')
+                ->unique()
+                ->sort()
+                ->values()
+                ->all();
+
+            $products = Product::whereIn('id', $allProductIds)
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $purchaseItemRows = [];
+            $stockMovementRows = [];
+
             foreach ($items as $item) {
-                PurchaseItem::create([
+                $product = $products->get($item['product_id']);
+                if (!$product) {
+                    throw new \Illuminate\Database\Eloquent\ModelNotFoundException("Product ID {$item['product_id']} not found.");
+                }
+
+                $purchaseItemRows[] = [
+                    'tenant_id'   => $tenantId,
                     'purchase_id' => $purchase->id,
                     'product_id'  => $item['product_id'],
                     'quantity'    => $item['quantity'],
                     'cost_price'  => $item['cost_price'],
-                ]);
+                    'created_at'  => $now,
+                    'updated_at'  => $now,
+                ];
 
-                Product::findOrFail($item['product_id'])->increment('stock', $item['quantity']);
+                $product->increment('stock', $item['quantity']);
 
-                StockMovement::create([
+                $stockMovementRows[] = [
                     'tenant_id'      => $tenantId,
                     'product_id'     => $item['product_id'],
                     'type'           => 'IN',
                     'quantity'       => $item['quantity'],
                     'reference_id'   => $purchase->id,
                     'reference_type' => 'purchase',
-                    'date'           => now(),
-                ]);
+                    'date'           => $nowDate,
+                    'created_at'     => $now,
+                    'updated_at'     => $now,
+                ];
+            }
+
+            if (!empty($purchaseItemRows)) {
+                PurchaseItem::insert($purchaseItemRows);
+            }
+            if (!empty($stockMovementRows)) {
+                StockMovement::insert($stockMovementRows);
             }
 
             $purchase->load(['supplier', 'purchaseItems.product']);
@@ -248,43 +362,88 @@ class PurchaseController extends Controller
         return DB::transaction(function () use ($request, $purchase) {
             // If items are being updated, reverse old stock movements first
             if ($request->has('items')) {
+                $purchase->load('purchaseItems');
+                $items = $request->input('items');
+                $tenantId = auth()->user()->tenant_id;
+                $now = now();
+                $movementDate = $request->input('purchase_date', $purchase->purchase_date);
+                $movementDateStr = \Illuminate\Support\Carbon::parse($movementDate)->toDateString();
+
+                $oldProductIds = $purchase->purchaseItems->pluck('product_id')->filter()->unique()->values()->all();
+                $allProductIds = collect($oldProductIds)
+                    ->merge(collect($items)->pluck('product_id'))
+                    ->filter()
+                    ->unique()
+                    ->sort()
+                    ->values()
+                    ->all();
+
+                $products = !empty($allProductIds)
+                    ? Product::whereIn('id', $allProductIds)->lockForUpdate()->get()->keyBy('id')
+                    : collect();
+
                 foreach ($purchase->purchaseItems as $oldItem) {
-                    Product::findOrFail($oldItem->product_id)->decrement('stock', $oldItem->quantity);
+                    $oldProduct = $products->get($oldItem->product_id);
+                    if (!$oldProduct) {
+                        throw new \Illuminate\Database\Eloquent\ModelNotFoundException("Product ID {$oldItem->product_id} not found.");
+                    }
+                    $oldProduct->decrement('stock', $oldItem->quantity);
+                }
+
+                if (!empty($oldProductIds)) {
                     StockMovement::where('reference_id', $purchase->id)
-                        ->where('product_id', $oldItem->product_id)
+                        ->whereIn('product_id', $oldProductIds)
                         ->delete();
                 }
 
                 $purchase->purchaseItems()->delete();
 
-                $items = $request->input('items');
                 $totalAmount = array_sum(array_map(fn($i) => $i['quantity'] * $i['cost_price'], $items));
+                $purchaseItemRows = [];
+                $stockMovementRows = [];
 
                 foreach ($items as $item) {
-                    PurchaseItem::create([
+                    $product = $products->get($item['product_id']);
+                    if (!$product) {
+                        throw new \Illuminate\Database\Eloquent\ModelNotFoundException("Product ID {$item['product_id']} not found.");
+                    }
+
+                    $purchaseItemRows[] = [
+                        'tenant_id'   => $tenantId,
                         'purchase_id' => $purchase->id,
                         'product_id'  => $item['product_id'],
                         'quantity'    => $item['quantity'],
                         'cost_price'  => $item['cost_price'],
-                    ]);
+                        'created_at'  => $now,
+                        'updated_at'  => $now,
+                    ];
 
-                    Product::findOrFail($item['product_id'])->increment('stock', $item['quantity']);
+                    $product->increment('stock', $item['quantity']);
 
-                    StockMovement::create([
-                        'tenant_id'      => auth()->user()->tenant_id,
+                    $stockMovementRows[] = [
+                        'tenant_id'      => $tenantId,
                         'product_id'     => $item['product_id'],
                         'type'           => 'IN',
                         'quantity'       => $item['quantity'],
                         'reference_id'   => $purchase->id,
                         'reference_type' => 'purchase',
-                        'date'           => $request->input('purchase_date', $purchase->purchase_date),
-                    ]);
+                        'date'           => $movementDateStr,
+                        'created_at'     => $now,
+                        'updated_at'     => $now,
+                    ];
+                }
+
+                if (!empty($purchaseItemRows)) {
+                    PurchaseItem::insert($purchaseItemRows);
+                }
+                if (!empty($stockMovementRows)) {
+                    StockMovement::insert($stockMovementRows);
                 }
 
                 $purchase->update([
                     'supplier_id'   => $request->input('supplier_id', $purchase->supplier_id),
                     'total_amount'  => $totalAmount,
-                    'purchase_date' => $request->input('purchase_date', $purchase->purchase_date),
+                    'purchase_date' => $movementDate,
                 ]);
             } else {
                 $purchase->update($request->only('supplier_id', 'purchase_date'));
@@ -305,9 +464,27 @@ class PurchaseController extends Controller
         $this->authorize('delete', $purchase);
 
         return DB::transaction(function () use ($purchase) {
+            $purchase->load('purchaseItems');
+
+            $productIds = $purchase->purchaseItems
+                ->pluck('product_id')
+                ->filter()
+                ->unique()
+                ->sort()
+                ->values()
+                ->all();
+
+            $products = !empty($productIds)
+                ? Product::whereIn('id', $productIds)->lockForUpdate()->get()->keyBy('id')
+                : collect();
+
             // Reverse stock for every item in this purchase
             foreach ($purchase->purchaseItems as $item) {
-                Product::findOrFail($item->product_id)->decrement('stock', $item->quantity);
+                $product = $products->get($item->product_id);
+                if (!$product) {
+                    throw new \Illuminate\Database\Eloquent\ModelNotFoundException("Product ID {$item->product_id} not found.");
+                }
+                $product->decrement('stock', $item->quantity);
             }
 
             // Remove associated stock movements

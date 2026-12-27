@@ -5,8 +5,8 @@ namespace App\Services\Ai;
 use App\Models\Product;
 use App\Models\Purchase;
 use App\Models\Sale;
-use App\Models\SaleItem;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class BusinessContextBuilder
 {
@@ -15,14 +15,15 @@ class BusinessContextBuilder
     }
 
     /**
-     * Build a sanitized text snapshot from the tenant's live business data.
+     * Build a sanitized text snapshot from the tenant's live business data
+     * using SQL aggregates and indexed lookups instead of full-table hydration.
      */
     public function buildForTenant(int|string $tenantId): string
     {
         $now = Carbon::now();
 
         $salesSummary     = $this->buildSalesSummary($tenantId, $now);
-        $purchasesSummary = $this->buildPurchasesSummary($tenantId);
+        $purchasesSummary = $this->buildPurchasesSummary($tenantId, $now);
         $inventorySummary = $this->buildInventorySummary($tenantId);
         $topProductsStr   = $this->buildTopProductsSummary($tenantId);
         $monthlyTrendStr  = implode(', ', $this->buildMonthlyTrend($tenantId, $now));
@@ -58,51 +59,84 @@ CONTEXT;
     }
 
     /**
+     * Compute all sales time-window totals & counts in a single SQL aggregate query.
+     *
      * @return array<string, float|int>
      */
     private function buildSalesSummary(int|string $tenantId, Carbon $now): array
     {
-        $allSales = Sale::where('tenant_id', $tenantId)->get();
+        $todayStart     = $now->toDateString();
+        $tomorrowStart  = $now->copy()->addDay()->toDateString();
+        $weekStart      = $now->copy()->startOfWeek()->toDateString();
+        $nextWeekStart  = $now->copy()->endOfWeek()->addDay()->toDateString();
+        $monthStart     = $now->copy()->startOfMonth()->toDateString();
+        $nextMonthStart = $now->copy()->startOfMonth()->addMonth()->toDateString();
+        $lastMonthStart = $now->copy()->startOfMonth()->subMonth()->toDateString();
 
-        $salesToday    = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->isToday());
-        $salesThisWeek = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->isCurrentWeek());
-        $salesThisMon  = $allSales->filter(fn($s) => Carbon::parse($s->sale_date)->isCurrentMonth());
-        $salesLastMon  = $allSales->filter(
-            fn($s) => Carbon::parse($s->sale_date)->month === $now->copy()->subMonth()->month
-                && Carbon::parse($s->sale_date)->year === $now->copy()->subMonth()->year
-        );
+        $agg = Sale::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->selectRaw(
+                'COALESCE(SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN total_amount ELSE 0 END), 0) as today_total, '
+                . 'SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN 1 ELSE 0 END) as today_count, '
+                . 'COALESCE(SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN total_amount ELSE 0 END), 0) as this_week_total, '
+                . 'SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN 1 ELSE 0 END) as this_week_count, '
+                . 'COALESCE(SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN total_amount ELSE 0 END), 0) as this_month_total, '
+                . 'SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN 1 ELSE 0 END) as this_month_count, '
+                . 'COALESCE(SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN total_amount ELSE 0 END), 0) as last_month_total, '
+                . 'SUM(CASE WHEN sale_date >= ? AND sale_date < ? THEN 1 ELSE 0 END) as last_month_count, '
+                . 'COALESCE(SUM(total_amount), 0) as all_time_total, '
+                . 'COUNT(*) as all_time_count',
+                [
+                    $todayStart, $tomorrowStart,
+                    $todayStart, $tomorrowStart,
+                    $weekStart, $nextWeekStart,
+                    $weekStart, $nextWeekStart,
+                    $monthStart, $nextMonthStart,
+                    $monthStart, $nextMonthStart,
+                    $lastMonthStart, $monthStart,
+                    $lastMonthStart, $monthStart,
+                ]
+            )
+            ->first();
 
         return [
-            'today_total'      => (float) $salesToday->sum('total_amount'),
-            'today_count'      => $salesToday->count(),
-            'this_week_total'  => (float) $salesThisWeek->sum('total_amount'),
-            'this_week_count'  => $salesThisWeek->count(),
-            'this_month_total' => (float) $salesThisMon->sum('total_amount'),
-            'this_month_count' => $salesThisMon->count(),
-            'last_month_total' => (float) $salesLastMon->sum('total_amount'),
-            'last_month_count' => $salesLastMon->count(),
-            'all_time_total'   => (float) $allSales->sum('total_amount'),
-            'all_time_count'   => $allSales->count(),
+            'today_total'      => (float) ($agg->today_total ?? 0),
+            'today_count'      => (int) ($agg->today_count ?? 0),
+            'this_week_total'  => (float) ($agg->this_week_total ?? 0),
+            'this_week_count'  => (int) ($agg->this_week_count ?? 0),
+            'this_month_total' => (float) ($agg->this_month_total ?? 0),
+            'this_month_count' => (int) ($agg->this_month_count ?? 0),
+            'last_month_total' => (float) ($agg->last_month_total ?? 0),
+            'last_month_count' => (int) ($agg->last_month_count ?? 0),
+            'all_time_total'   => (float) ($agg->all_time_total ?? 0),
+            'all_time_count'   => (int) ($agg->all_time_count ?? 0),
         ];
     }
 
     /**
+     * Aggregate monthly revenue for the last 6 months in SQL using the (tenant_id, sale_date) index.
+     *
      * @return array<int, string>
      */
     private function buildMonthlyTrend(int|string $tenantId, Carbon $now): array
     {
-        $allSales = Sale::where('tenant_id', $tenantId)->get();
-        $monthlyTrend = [];
+        $windowStart    = $now->copy()->startOfMonth()->subMonths(5)->toDateString();
+        $nextMonthStart = $now->copy()->startOfMonth()->addMonth()->toDateString();
 
+        $totalsByMonth = Sale::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->where('sale_date', '>=', $windowStart)
+            ->where('sale_date', '<', $nextMonthStart)
+            ->selectRaw('SUBSTR(sale_date, 1, 7) as ym, COALESCE(SUM(total_amount), 0) as total')
+            ->groupByRaw('SUBSTR(sale_date, 1, 7)')
+            ->pluck('total', 'ym');
+
+        $monthlyTrend = [];
         for ($i = 5; $i >= 0; $i--) {
-            $month = $now->copy()->subMonths($i);
+            $month = $now->copy()->startOfMonth()->subMonths($i);
+            $ym    = $month->format('Y-m');
             $label = $month->format('M Y');
-            $total = (float) $allSales
-                ->filter(
-                    fn($s) => Carbon::parse($s->sale_date)->month === (int) $month->month
-                        && Carbon::parse($s->sale_date)->year === (int) $month->year
-                )
-                ->sum('total_amount');
+            $total = (float) ($totalsByMonth[$ym] ?? 0);
             $monthlyTrend[] = "{$label}: UGX " . number_format($total, 0);
         }
 
@@ -110,30 +144,52 @@ CONTEXT;
     }
 
     /**
+     * Compute current-month purchases total & count in a single indexed SQL query.
+     *
      * @return array<string, float|int>
      */
-    private function buildPurchasesSummary(int|string $tenantId): array
+    private function buildPurchasesSummary(int|string $tenantId, Carbon $now): array
     {
-        $allPurchases = Purchase::where('tenant_id', $tenantId)->get();
-        $purchThisMon = $allPurchases->filter(fn($p) => Carbon::parse($p->purchase_date ?? $p->created_at)->isCurrentMonth());
+        $monthStart     = $now->copy()->startOfMonth()->toDateString();
+        $nextMonthStart = $now->copy()->startOfMonth()->addMonth()->toDateString();
+
+        $agg = Purchase::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->where('purchase_date', '>=', $monthStart)
+            ->where('purchase_date', '<', $nextMonthStart)
+            ->selectRaw('COALESCE(SUM(total_amount), 0) as total, COUNT(*) as cnt')
+            ->first();
 
         return [
-            'this_month_total' => (float) $purchThisMon->sum('total_amount'),
-            'this_month_count' => $purchThisMon->count(),
+            'this_month_total' => (float) ($agg->total ?? 0),
+            'this_month_count' => (int) ($agg->cnt ?? 0),
         ];
     }
 
     /**
+     * Count total products and fetch only low-stock / out-of-stock rows instead of hydrating every product.
+     *
      * @return array<string, mixed>
      */
     private function buildInventorySummary(int|string $tenantId): array
     {
-        $products   = Product::where('tenant_id', $tenantId)->get();
-        $lowStock   = $products->filter(fn($p) => $p->stock <= $p->reorder_level && $p->stock > 0);
-        $outOfStock = $products->filter(fn($p) => $p->stock <= 0);
+        $totalCount = Product::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->count();
+
+        $alertProducts = Product::withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)
+            ->where(function ($q) {
+                $q->where('stock', '<=', 0)
+                    ->orWhereColumn('stock', '<=', 'reorder_level');
+            })
+            ->get(['name', 'stock', 'reorder_level']);
+
+        $lowStock   = $alertProducts->filter(fn($p) => $p->stock <= $p->reorder_level && $p->stock > 0);
+        $outOfStock = $alertProducts->filter(fn($p) => $p->stock <= 0);
 
         return [
-            'total_count'        => $products->count(),
+            'total_count'        => $totalCount,
             'low_stock_count'    => $lowStock->count(),
             'low_stock_str'      => $lowStock->map(
                 fn($p) => '  - ' . $this->security->sanitizeUntrustedData((string) $p->name) . ": {$p->stock} left (reorder at {$p->reorder_level})"
@@ -145,26 +201,26 @@ CONTEXT;
         ];
     }
 
+    /**
+     * Compute top 5 products by all-time revenue directly in SQL instead of loading all sale_items.
+     */
     private function buildTopProductsSummary(int|string $tenantId): string
     {
-        $productRevenue = SaleItem::whereHas('sale', fn($q) => $q->where('tenant_id', $tenantId))
-            ->with('product:id,name')
-            ->get()
-            ->groupBy('product_id')
-            ->map(function ($items) {
-                $rawName = $items->first()->product->name ?? "Product #{$items->first()->product_id}";
-                return [
-                    'name'    => $this->security->sanitizeUntrustedData((string) $rawName),
-                    'revenue' => (float) $items->sum('subtotal'),
-                    'qty'     => (int) $items->sum('quantity'),
-                ];
-            })
-            ->sortByDesc('revenue')
-            ->take(5);
+        $topRows = DB::table('sale_items')
+            ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
+            ->leftJoin('products', 'products.id', '=', 'sale_items.product_id')
+            ->where('sales.tenant_id', $tenantId)
+            ->groupBy('sale_items.product_id', 'products.name')
+            ->selectRaw('sale_items.product_id, products.name as product_name, COALESCE(SUM(sale_items.subtotal), 0) as revenue, COALESCE(SUM(sale_items.quantity), 0) as qty')
+            ->orderByDesc('revenue')
+            ->limit(5)
+            ->get();
 
-        return $productRevenue->map(
-            fn($p) => "  - {$p['name']}: UGX " . number_format($p['revenue'], 0) . " ({$p['qty']} units)"
-        )->implode("\n") ?: '  None';
+        return $topRows->map(function ($row) {
+            $rawName = $row->product_name ?? "Product #{$row->product_id}";
+            $safeName = $this->security->sanitizeUntrustedData((string) $rawName);
+            return "  - {$safeName}: UGX " . number_format((float) $row->revenue, 0) . ' (' . (int) $row->qty . ' units)';
+        })->implode("\n") ?: '  None';
     }
 
     private function fmt(float $amount): string
