@@ -94,13 +94,14 @@ class AuthControllerTest extends TestCase
              ->assertJsonValidationErrors(['username']);
     }
 
-    /** Test 4: Register with invalid characters (spaces, special chars) → 422 */
+    /** Test 4: Register accepts letters-only, numbers, and special characters in username, and rejects spaces */
     public function test_register_with_invalid_username_characters_returns_422(): void
     {
-        foreach (['user name', 'user@name', 'user-name', 'user.name'] as $bad) {
+        // Usernames with whitespace must still be rejected
+        foreach (['user name', "user\tname", '  ab  '] as $bad) {
             $payload = [
                 'name'                  => 'Test User',
-                'email'                 => 'test_' . md5($bad) . '@example.com',
+                'email'                 => 'bad_' . md5($bad) . '@example.com',
                 'username'              => $bad,
                 'password'              => 'Password1!',
                 'password_confirmation' => 'Password1!',
@@ -110,6 +111,29 @@ class AuthControllerTest extends TestCase
             $this->postJson('/api/register', $payload)
                  ->assertStatus(422)
                  ->assertJsonValidationErrors(['username']);
+        }
+
+        // Plain letters (no numbers/symbols), numbers, and special characters must all be accepted
+        foreach (['collins', 'shop2027', '0704276760', 'user@name', 'user-name', 'user.name', 'shop#1!'] as $good) {
+            $payload = [
+                'name'                  => 'Valid User',
+                'email'                 => 'good_' . md5($good) . '@example.com',
+                'username'              => $good,
+                'password'              => 'Password1',
+                'password_confirmation' => 'Password1',
+                'business_name'         => 'Shop ' . md5($good),
+            ];
+
+            $this->postJson('/api/register', $payload)
+                 ->assertStatus(201)
+                 ->assertJsonPath('success', true);
+
+            // Logging in with that username (including special characters like @ and #) must work
+            $this->postJson('/api/login', [
+                'login'    => $good,
+                'password' => 'Password1',
+            ])->assertStatus(200)
+              ->assertJsonPath('success', true);
         }
     }
 
@@ -482,5 +506,104 @@ class AuthControllerTest extends TestCase
           ->assertJsonPath('success', false);
 
         Mail::assertNothingSent();
+    }
+
+    // ── REGISTRATION PASSWORD STRENGTH (GOOD & ABOVE) TESTS ──
+
+    /** Test 18: Registration accepts Good passwords (8+ chars + any 2 of mixed case, numbers, symbols) and Strong passwords */
+    public function test_register_accepts_good_and_strong_passwords(): void
+    {
+        $validPasswords = [
+            ['email' => 'good1@example.com', 'username' => 'good_mixed_num', 'password' => 'Password1'],
+            ['email' => 'good2@example.com', 'username' => 'good_mixed_sym', 'password' => 'Password!'],
+            ['email' => 'good3@example.com', 'username' => 'good_num_sym', 'password' => 'password1!'],
+            ['email' => 'strong1@example.com', 'username' => 'strong_all', 'password' => 'Password1!'],
+        ];
+
+        foreach ($validPasswords as $case) {
+            $response = $this->postJson('/api/register', [
+                'name'                  => 'Test Owner',
+                'email'                 => $case['email'],
+                'username'              => $case['username'],
+                'password'              => $case['password'],
+                'password_confirmation' => $case['password'],
+                'business_name'         => 'Shop ' . $case['username'],
+            ]);
+
+            $response->assertStatus(201)
+                     ->assertJsonPath('success', true);
+        }
+    }
+
+    /** Test 19: Registration rejects Weak, Fair, and short (< 8 chars) passwords */
+    public function test_register_rejects_weak_fair_and_short_passwords(): void
+    {
+        $invalidPasswords = [
+            'short'       => 'Aa1!xyz',   // 7 chars even with all 3 classes
+            'weak_lower'  => 'abcdefgh',  // 8 chars, 0 classes (Weak)
+            'fair_mixed'  => 'Abcdefgh',  // 8 chars, 1 class: mixed case only (Fair)
+            'fair_number' => 'abcdef12',  // 8 chars, 1 class: number only (Fair)
+            'fair_symbol' => 'abcdefg!',  // 8 chars, 1 class: symbol only (Fair)
+        ];
+
+        foreach ($invalidPasswords as $label => $password) {
+            $response = $this->postJson('/api/register', [
+                'name'                  => 'Reject Owner',
+                'email'                 => "reject_{$label}@example.com",
+                'username'              => "reject_{$label}",
+                'password'              => $password,
+                'password_confirmation' => $password,
+                'business_name'         => "Reject Shop {$label}",
+            ]);
+
+            $response->assertStatus(422)
+                     ->assertJsonValidationErrors(['password']);
+        }
+    }
+
+    /** Test 20: Once a username is used, no one can reuse it even after the original user changes username or is deleted */
+    public function test_used_username_cannot_be_reused_after_change_or_deletion(): void
+    {
+        // Register initial user with a username containing special chars
+        $this->postJson('/api/register', [
+            'name'                  => 'Original Owner',
+            'email'                 => 'orig@example.com',
+            'username'              => 'Collins#256',
+            'password'              => 'Password1',
+            'password_confirmation' => 'Password1',
+            'business_name'         => 'Original Shop',
+        ])->assertStatus(201);
+
+        $origUser = User::withoutGlobalScopes()->where('email', 'orig@example.com')->firstOrFail();
+
+        // Owner changes username to a new one
+        $origUser->update(['username' => 'collins_new']);
+
+        // Another person tries to register with the previously used username -> must fail (422)
+        $this->postJson('/api/register', [
+            'name'                  => 'Second Person',
+            'email'                 => 'second@example.com',
+            'username'              => 'collins#256',
+            'password'              => 'Password1',
+            'password_confirmation' => 'Password1',
+            'business_name'         => 'Second Shop',
+        ])->assertStatus(422)
+          ->assertJsonValidationErrors(['username']);
+
+        // Now delete the original user completely
+        $origUser->delete();
+
+        // Neither the deleted user's current username nor previous username can ever be reused
+        foreach (['collins_new', 'COLLINS_NEW', 'collins#256'] as $reused) {
+            $this->postJson('/api/register', [
+                'name'                  => 'Third Person',
+                'email'                 => 'third_' . md5($reused) . '@example.com',
+                'username'              => $reused,
+                'password'              => 'Password1',
+                'password_confirmation' => 'Password1',
+                'business_name'         => 'Third Shop',
+            ])->assertStatus(422)
+              ->assertJsonValidationErrors(['username']);
+        }
     }
 }

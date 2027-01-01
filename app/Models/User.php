@@ -51,6 +51,25 @@ class User extends Authenticatable
         ];
     }
 
+    protected static function booted(): void
+    {
+        static::created(function (User $user): void {
+            if (!empty($user->username)) {
+                UsedUsername::claim($user->username, (int) $user->id);
+            }
+        });
+
+        static::updated(function (User $user): void {
+            if ($user->wasChanged('username')) {
+                UsedUsername::claim($user->username, (int) $user->id);
+            }
+        });
+
+        static::deleted(function (User $user): void {
+            UsedUsername::releaseOwner((int) $user->id);
+        });
+    }
+
     // Relationships
     public function tenant()
     {

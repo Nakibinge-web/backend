@@ -314,4 +314,213 @@ class UserControllerTest extends TestCase
             $this->tokenFor($owner)
         )->assertStatus(404);
     }
+
+    // ── OWNER PASSWORD CHANGE IN USER CONTROL TESTS ──────────────────
+
+    /** 13. Owner can change their own password via PUT /api/users/me/password */
+    public function test_owner_can_change_own_password_in_user_control(): void
+    {
+        [$owner, $tenant] = $this->createOwner();
+        $oldDeviceToken = $owner->createToken('old-device');
+        $activeHeaders = $this->tokenFor($owner);
+
+        $response = $this->putJson(
+            '/api/users/me/password',
+            [
+                'current_password'      => 'Password1!',
+                'password'              => 'NewOwnerPass2027',
+                'password_confirmation' => 'NewOwnerPass2027',
+            ],
+            $activeHeaders
+        );
+
+        $response->assertStatus(200)
+                 ->assertJsonPath('success', true);
+
+        // Old password no longer works
+        $this->postJson('/api/login', [
+            'login'    => $owner->email,
+            'password' => 'Password1!',
+        ])->assertStatus(401);
+
+        // New Good password works immediately
+        $this->postJson('/api/login', [
+            'login'    => $owner->email,
+            'password' => 'NewOwnerPass2027',
+        ])->assertStatus(200)
+          ->assertJsonPath('success', true);
+
+        // Old device token was revoked while active session remained usable
+        $this->assertDatabaseMissing('personal_access_tokens', [
+            'id' => $oldDeviceToken->accessToken->id,
+        ]);
+    }
+
+    /** 14. Owner password change rejects wrong current password, same password, and weak/fair passwords */
+    public function test_owner_password_change_validates_current_and_new_password(): void
+    {
+        [$owner, $tenant] = $this->createOwner();
+        $headers = $this->tokenFor($owner);
+
+        // Wrong current password -> 422
+        $this->putJson('/api/users/me/password', [
+            'current_password'      => 'WrongPass1!',
+            'password'              => 'NewGoodPass1',
+            'password_confirmation' => 'NewGoodPass1',
+        ], $headers)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['current_password']);
+
+        // Weak/Fair new password -> 422
+        $this->putJson('/api/users/me/password', [
+            'current_password'      => 'Password1!',
+            'password'              => 'Abcdefgh',
+            'password_confirmation' => 'Abcdefgh',
+        ], $headers)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['password']);
+
+        // Same as current password -> 422
+        $this->putJson('/api/users/me/password', [
+            'current_password'      => 'Password1!',
+            'password'              => 'Password1!',
+            'password_confirmation' => 'Password1!',
+        ], $headers)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['password']);
+
+        // Original password remains intact
+        $this->assertTrue(Hash::check('Password1!', $owner->fresh()->password));
+    }
+
+    /** 15. Non-owner staff cannot use owner changeOwnPassword endpoint or edit owner account */
+    public function test_staff_cannot_change_owner_password_or_use_owner_password_endpoint(): void
+    {
+        [$owner, $tenant] = $this->createOwner();
+        $staff = $this->createStaff($tenant);
+
+        $this->putJson('/api/users/me/password', [
+            'current_password'      => 'Password1!',
+            'password'              => 'StaffNewPass1',
+            'password_confirmation' => 'StaffNewPass1',
+        ], $this->tokenFor($staff))
+            ->assertStatus(403);
+
+        // Even an admin cannot edit an owner's password via PUT /api/users/{owner}
+        $adminRole = Role::firstOrCreate(
+            ['name' => 'admin', 'tenant_id' => null],
+            ['description' => 'Admin', 'is_default' => true]
+        );
+        $staff->roles()->attach($adminRole->id);
+
+        $this->putJson("/api/users/{$owner->id}", [
+            'password' => 'HijackedPass1!',
+        ], $this->tokenFor($staff))
+            ->assertStatus(403);
+    }
+
+    /** 16. Owner with hidden developer role can edit self & change password without losing roles or username */
+    public function test_owner_with_developer_role_can_update_own_password_and_preserve_username_and_roles(): void
+    {
+        [$owner, $tenant] = $this->createOwner();
+        $devRole = Role::firstOrCreate(
+            ['name' => 'developer', 'tenant_id' => null],
+            ['description' => 'Developer', 'is_default' => true]
+        );
+        $owner->roles()->attach($devRole->id);
+        $ownerRole = Role::where('name', 'owner')->firstOrFail();
+
+        $headers = $this->tokenFor($owner);
+
+        // GET /api/users/{owner} returns username and is_active
+        $this->getJson("/api/users/{$owner->id}", $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.username', $owner->username)
+            ->assertJsonPath('data.is_active', true);
+
+        // PUT /api/users/{owner} with new password + role_ids including developer role succeeds and keeps developer role
+        $this->putJson("/api/users/{$owner->id}", [
+            'name'     => 'Updated Owner',
+            'username' => $owner->username,
+            'email'    => $owner->email,
+            'password' => 'OwnerUpdated1',
+            'role_ids' => [$ownerRole->id, $devRole->id],
+        ], $headers)->assertStatus(200);
+
+        $fresh = $owner->fresh();
+        $this->assertTrue(Hash::check('OwnerUpdated1', $fresh->password));
+        $this->assertTrue($fresh->hasRole('owner'));
+        $this->assertTrue($fresh->hasRole('developer'));
+        $this->assertEquals($owner->username, $fresh->username);
+    }
+
+    // ── USER CONTROL USERNAME FLEXIBILITY & PERMANENT NON-REUSE TESTS ──
+
+    /** 17. User Control accepts plain-letter, numeric, and special-character usernames and never allows reuse */
+    public function test_user_control_accepts_flexible_usernames_and_permanently_blocks_reuse(): void
+    {
+        [$owner, $tenant] = $this->createOwner();
+        $cashierRole = Role::firstOrCreate(
+            ['name' => 'cashier', 'tenant_id' => null],
+            ['description' => 'Cashier', 'is_default' => true]
+        );
+        $headers = $this->tokenFor($owner);
+
+        // Create users with: plain letters only, numbers only, and special characters
+        $usernames = ['nakibinge', '0781327479', 'cashier#1@pos'];
+        $createdIds = [];
+
+        foreach ($usernames as $uname) {
+            $res = $this->postJson('/api/users', [
+                'name'     => 'Staff ' . $uname,
+                'username' => $uname,
+                'password' => 'GoodPass1',
+                'role_ids' => [$cashierRole->id],
+            ], $headers);
+
+            $res->assertStatus(201)
+                ->assertJsonPath('data.username', strtolower($uname));
+
+            $createdIds[$uname] = $res->json('data.id');
+        }
+
+        // Duplicate while active (different case) -> 422
+        $this->postJson('/api/users', [
+            'name'     => 'Duplicate Staff',
+            'username' => 'NAKIBINGE',
+            'password' => 'GoodPass1',
+            'role_ids' => [$cashierRole->id],
+        ], $headers)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['username']);
+
+        // Delete the special-character staff user
+        $this->deleteJson("/api/users/{$createdIds['cashier#1@pos']}", [], $headers)
+            ->assertStatus(200);
+
+        // Trying to reuse the deleted user's username -> still 422!
+        $this->postJson('/api/users', [
+            'name'     => 'Reuse Attempt',
+            'username' => 'cashier#1@pos',
+            'password' => 'GoodPass1',
+            'role_ids' => [$cashierRole->id],
+        ], $headers)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['username']);
+
+        // Change 'nakibinge' to 'nakibinge.new'
+        $this->putJson("/api/users/{$createdIds['nakibinge']}", [
+            'username' => 'nakibinge.new',
+        ], $headers)->assertStatus(200);
+
+        // Trying to reuse the vacated 'nakibinge' username -> still 422!
+        $this->postJson('/api/users', [
+            'name'     => 'Old Username Reuse',
+            'username' => 'nakibinge',
+            'password' => 'GoodPass1',
+            'role_ids' => [$cashierRole->id],
+        ], $headers)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['username']);
+    }
 }

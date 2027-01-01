@@ -3,14 +3,16 @@
 namespace App\Http\Controllers;
 
 use App\Models\User;
+use App\Models\UsedUsername;
 use App\Models\Role;
 use App\Models\Permission;
+use App\Rules\GoodPassword;
+use App\Rules\ValidUsername;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Validation\Rules\Password;
 
 class UserController extends Controller
 {
@@ -53,6 +55,64 @@ class UserController extends Controller
     }
 
     /**
+     * Allow the business owner to change their own password from User Control.
+     * PUT /api/users/me/password
+     */
+    public function changeOwnPassword(Request $request): JsonResponse
+    {
+        $actor = Auth::user();
+
+        if (!$actor || !$actor->hasRole('owner')) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Only business owners can change their password here.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'current_password' => 'required|string',
+            'password'         => ['required', 'string', 'min:8', 'confirmed', new GoodPassword()],
+        ], [
+            'current_password.required' => 'Please enter your current password.',
+            'password.confirmed'        => 'The new password confirmation does not match.',
+        ]);
+
+        if (!Hash::check($validated['current_password'], $actor->password)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Your current password is incorrect.',
+                'errors'  => [
+                    'current_password' => ['Your current password is incorrect.'],
+                ],
+            ], 422);
+        }
+
+        if (Hash::check($validated['password'], $actor->password)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'New password must be different from your current password.',
+                'errors'  => [
+                    'password' => ['New password must be different from your current password.'],
+                ],
+            ], 422);
+        }
+
+        $actor->password = Hash::make($validated['password']);
+        $actor->save();
+
+        // Keep the current active token working while revoking other old sessions
+        $currentToken = $actor->currentAccessToken();
+        if ($currentToken && isset($currentToken->id)) {
+            $actor->tokens()->where('id', '!=', $currentToken->id)->delete();
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Your password has been updated successfully.',
+        ]);
+    }
+
+    /**
      * Create a new user within the current tenant.
      * POST /api/users  — requires owner/admin role OR users.create permission
      */
@@ -87,18 +147,17 @@ class UserController extends Controller
 
         $validated = $request->validate([
             'name'       => 'required|string|max:255',
-            'username'   => 'required_without:email|nullable|string|min:3|max:30|alpha_dash|unique:users,username',
+            'username'   => ['required_without:email', 'nullable', 'string', 'min:3', 'max:30', new ValidUsername()],
             'email'      => 'required_without:username|nullable|email|max:255|unique:users,email',
             'role_ids'   => 'required|array|min:1',
             'role_ids.*' => 'exists:roles,id',
-            'password'   => ['required', Password::min(8)->mixedCase()->numbers()],
+            'password'   => ['required', 'string', 'min:8', new GoodPassword()],
             'is_active'  => 'nullable|boolean',
         ], [
             'username.required_without' => 'A username is required when no email address is provided.',
             'email.required_without'    => 'An email address is required when no username is provided.',
-            'username.alpha_dash'       => 'Username may only contain letters, numbers, dashes, and underscores.',
             'email.unique'              => 'This email address is already registered to another user.',
-            'username.unique'           => 'This username is already taken by another user.',
+            'username.unique'           => 'This username has already been used and cannot be reused.',
         ]);
 
         if (!empty($validated['email']) && User::withoutGlobalScopes()->whereRaw('LOWER(email) = ?', [strtolower(trim($validated['email']))])->exists()) {
@@ -109,11 +168,11 @@ class UserController extends Controller
             ], 422);
         }
 
-        if (!empty($validated['username']) && User::withoutGlobalScopes()->whereRaw('LOWER(username) = ?', [strtolower(trim($validated['username']))])->exists()) {
+        if (!empty($validated['username']) && UsedUsername::isUnavailable($validated['username'])) {
             return response()->json([
                 'success' => false,
-                'message' => 'This username is already taken by another user.',
-                'errors'  => ['username' => ['This username is already taken by another user.']],
+                'message' => 'This username has already been used and cannot be reused.',
+                'errors'  => ['username' => ['This username has already been used and cannot be reused.']],
             ], 422);
         }
 
@@ -202,9 +261,9 @@ class UserController extends Controller
 
         $validated = $request->validate([
             'name'              => 'required|string|max:255',
-            'username'          => 'required_without:email|nullable|string|min:3|max:30|alpha_dash|unique:users,username',
+            'username'          => ['required_without:email', 'nullable', 'string', 'min:3', 'max:30', new ValidUsername()],
             'email'             => 'required_without:username|nullable|email|max:255|unique:users,email',
-            'password'          => ['required', Password::min(8)->mixedCase()->numbers()],
+            'password'          => ['required', 'string', 'min:8', new GoodPassword()],
             'role_name'         => 'required|string|max:255',
             'role_description'  => 'nullable|string|max:500',
             'permission_ids'    => 'required|array|min:1',
@@ -212,9 +271,8 @@ class UserController extends Controller
         ], [
             'username.required_without' => 'A username is required when no email address is provided.',
             'email.required_without'    => 'An email address is required when no username is provided.',
-            'username.alpha_dash'       => 'Username may only contain letters, numbers, dashes, and underscores.',
             'email.unique'              => 'This email address is already registered to another user.',
-            'username.unique'           => 'This username is already taken by another user.',
+            'username.unique'           => 'This username has already been used and cannot be reused.',
         ]);
 
         if (!empty($validated['email']) && User::withoutGlobalScopes()->whereRaw('LOWER(email) = ?', [strtolower(trim($validated['email']))])->exists()) {
@@ -225,11 +283,11 @@ class UserController extends Controller
             ], 422);
         }
 
-        if (!empty($validated['username']) && User::withoutGlobalScopes()->whereRaw('LOWER(username) = ?', [strtolower(trim($validated['username']))])->exists()) {
+        if (!empty($validated['username']) && UsedUsername::isUnavailable($validated['username'])) {
             return response()->json([
                 'success' => false,
-                'message' => 'This username is already taken by another user.',
-                'errors'  => ['username' => ['This username is already taken by another user.']],
+                'message' => 'This username has already been used and cannot be reused.',
+                'errors'  => ['username' => ['This username has already been used and cannot be reused.']],
             ], 422);
         }
 
@@ -377,7 +435,9 @@ class UserController extends Controller
         return response()->json(['success' => true, 'data' => [
             'id'         => $user->id,
             'name'       => $user->name,
+            'username'   => $user->username,
             'email'      => $user->email,
+            'is_active'  => $user->is_active,
             'roles'      => $roles,
             'tenant'     => $user->tenant->name,
             'created_at' => $user->created_at,
@@ -406,6 +466,11 @@ class UserController extends Controller
             }
         }
 
+        // Prevent non-owners from editing an owner account (including changing the owner's password)
+        if ($user->hasRole('owner') && !$actor->hasRole('owner')) {
+            return response()->json(['success' => false, 'message' => 'Only owners can edit an owner account.'], 403);
+        }
+
         if ($request->filled('username')) {
             $request->merge(['username' => strtolower(trim((string) $request->username))]);
         }
@@ -414,18 +479,25 @@ class UserController extends Controller
         }
 
         $validated = $request->validate([
-            'name'      => 'sometimes|required|string|max:255',
-            'username'  => 'sometimes|nullable|string|min:3|max:30|alpha_dash|unique:users,username,' . $user->id,
-            'email'     => 'sometimes|nullable|email|max:255|unique:users,email,' . $user->id,
-            'password'  => ['sometimes', 'nullable', Password::min(8)->mixedCase()->numbers()],
-            'is_active' => 'sometimes|boolean',
-            'role_ids'  => 'sometimes|array|min:1',
+            'name'       => 'sometimes|required|string|max:255',
+            'username'   => ['sometimes', 'nullable', 'string', 'min:3', 'max:30', new ValidUsername((int) $user->id)],
+            'email'      => 'sometimes|nullable|email|max:255|unique:users,email,' . $user->id,
+            'password'   => ['sometimes', 'nullable', 'string', 'min:8', new GoodPassword()],
+            'is_active'  => 'sometimes|boolean',
+            'role_ids'   => 'sometimes|array|min:1',
             'role_ids.*' => 'exists:roles,id',
         ], [
-            'username.alpha_dash' => 'Username may only contain letters, numbers, dashes, and underscores.',
-            'email.unique'        => 'This email address is already registered to another user.',
-            'username.unique'     => 'This username is already taken by another user.',
+            'email.unique'    => 'This email address is already registered to another user.',
+            'username.unique' => 'This username has already been used and cannot be reused.',
         ]);
+
+        // Prevent users (including owners) from disabling their own account
+        if ($user->id === $actor->id && array_key_exists('is_active', $validated) && !$validated['is_active']) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You cannot disable your own account.',
+            ], 422);
+        }
 
         $finalEmail = array_key_exists('email', $validated)
             ? (!empty($validated['email']) ? strtolower(trim($validated['email'])) : null)
@@ -442,11 +514,11 @@ class UserController extends Controller
             ], 422);
         }
 
-        if (!empty($finalUsername) && User::withoutGlobalScopes()->where('id', '!=', $user->id)->whereRaw('LOWER(username) = ?', [strtolower($finalUsername)])->exists()) {
+        if (!empty($finalUsername) && UsedUsername::isUnavailable($finalUsername, (int) $user->id)) {
             return response()->json([
                 'success' => false,
-                'message' => 'This username is already taken by another user.',
-                'errors'  => ['username' => ['This username is already taken by another user.']],
+                'message' => 'This username has already been used and cannot be reused.',
+                'errors'  => ['username' => ['This username has already been used and cannot be reused.']],
             ], 422);
         }
 
@@ -464,36 +536,69 @@ class UserController extends Controller
             $validated['username'] = $finalUsername;
         }
 
+        $passwordChanged = false;
         if (!empty($validated['password'])) {
             $validated['password'] = Hash::make($validated['password']);
+            $passwordChanged = true;
         } else {
             unset($validated['password']);
         }
 
-        // Handle role updates if provided
+        // Handle role updates if provided (preserving any hidden system developer role)
         if (isset($validated['role_ids'])) {
             $tenantId = Auth::user()->tenant_id;
+            $developerRole = Role::where('name', 'developer')->whereNull('tenant_id')->first();
+            $targetHasDeveloper = $developerRole && $user->roles()->where('roles.id', $developerRole->id)->exists();
+
+            $requestedRoleIds = array_values(array_unique(array_map('intval', $validated['role_ids'])));
+            $visibleRequestedIds = $developerRole
+                ? array_values(array_filter($requestedRoleIds, fn (int $rid) => $rid !== (int) $developerRole->id))
+                : $requestedRoleIds;
+
+            // Block non-developers from injecting the system developer role
+            if ($developerRole && in_array((int) $developerRole->id, $requestedRoleIds, true) && !$targetHasDeveloper) {
+                return response()->json(['success' => false, 'message' => 'One or more roles are not accessible.'], 422);
+            }
 
             $validRoleIds = Role::visibleTo($tenantId)
-                                ->whereIn('id', $validated['role_ids'])
-                                ->pluck('id');
+                                ->whereIn('id', $visibleRequestedIds)
+                                ->pluck('id')
+                                ->map(fn ($id) => (int) $id)
+                                ->all();
 
-            if ($validRoleIds->count() !== count($validated['role_ids'])) {
+            if (count($validRoleIds) !== count($visibleRequestedIds)) {
                 return response()->json(['success' => false, 'message' => 'One or more roles are not accessible.'], 422);
             }
 
             $ownerRole = Role::where('name', 'owner')->whereNull('tenant_id')->first();
             $actorIsOwner = Auth::user()->hasRole('owner');
 
-            if ($ownerRole && in_array($ownerRole->id, $validated['role_ids']) && !$actorIsOwner) {
+            if ($ownerRole && in_array((int) $ownerRole->id, $validRoleIds, true) && !$actorIsOwner) {
                 return response()->json(['success' => false, 'message' => 'Only owners can assign the owner role.'], 403);
             }
 
-            $user->roles()->sync($validRoleIds);
+            // Prevent an owner from accidentally stripping their own owner role
+            if ($ownerRole && $user->id === $actor->id && $user->hasRole('owner') && !in_array((int) $ownerRole->id, $validRoleIds, true)) {
+                $validRoleIds[] = (int) $ownerRole->id;
+            }
+
+            // Preserve existing system developer role so editing own profile/password never strips it
+            if ($targetHasDeveloper && $developerRole) {
+                $validRoleIds[] = (int) $developerRole->id;
+            }
+
+            $user->roles()->sync(array_values(array_unique($validRoleIds)));
             unset($validated['role_ids']);
         }
 
         $user->update($validated);
+
+        if ($passwordChanged && $user->id === $actor->id) {
+            $currentToken = $actor->currentAccessToken();
+            if ($currentToken && isset($currentToken->id)) {
+                $user->tokens()->where('id', '!=', $currentToken->id)->delete();
+            }
+        }
 
         return response()->json([
             'success' => true,

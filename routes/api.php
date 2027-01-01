@@ -143,10 +143,11 @@ Route::middleware(['auth:sanctum', 'throttle:api', 'tenant'])->group(function ()
 
     // Users
     Route::prefix('users')->group(function () {
-        Route::get('/',         [UserController::class, 'index']);
-        Route::get('/me',       [UserController::class, 'me']);
-        Route::get('/by-role',  [UserController::class, 'getUsersByRole']);
-        Route::get('/{user}',   [UserController::class, 'show']);
+        Route::get('/',              [UserController::class, 'index']);
+        Route::get('/me',            [UserController::class, 'me']);
+        Route::put('/me/password',   [UserController::class, 'changeOwnPassword']);
+        Route::get('/by-role',       [UserController::class, 'getUsersByRole']);
+        Route::get('/{user}',        [UserController::class, 'show']);
 
         // Only owners and admins can create, update, or delete users,
         // OR users who have the relevant granular permission.

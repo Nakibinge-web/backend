@@ -9,14 +9,16 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
-use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
 use App\Http\Middleware\ApiFloodProtection;
 use App\Jobs\SendPasswordResetOtpJob;
 use App\Mail\PasswordResetOtpMailable;
 use App\Models\PasswordResetOtp;
 use App\Models\Tenant;
+use App\Models\UsedUsername;
 use App\Models\User;
+use App\Rules\GoodPassword;
+use App\Rules\ValidUsername;
 
 class AuthController extends Controller
 {
@@ -280,18 +282,18 @@ class AuthController extends Controller
         $request->validate([
             'name'          => 'required|string|max:255',
             'email'         => 'required|string|email|max:255|unique:users,email',
-            'username'      => 'required|string|min:3|max:30|regex:/^[a-zA-Z0-9_]+$/|unique:users,username',
-            'password'      => ['required', 'confirmed', Password::min(8)->mixedCase()->numbers()->symbols()],
+            'username'      => ['required', 'string', 'min:3', 'max:30', new ValidUsername()],
+            'password'      => ['required', 'string', 'min:8', 'confirmed', new GoodPassword()],
             'business_name' => 'required|string|max:255',
             'phone'         => 'nullable|string|max:20',
             'address'       => 'nullable|string',
             'logo'          => $logoRule,
         ], [
             'email.unique'    => 'This email address is already registered to another user. Please use a different email.',
-            'username.unique' => 'This username is already taken by another user. Please choose a different username.',
+            'username.unique' => 'This username has already been used and cannot be reused. Please choose a different username.',
         ]);
 
-        // Case-insensitive guard across all tenants (covers binary/case-sensitive DB collations)
+        // Case-insensitive guard across all tenants and permanently reserved username history
         $normalizedEmail = strtolower(trim((string) $request->email));
         $normalizedUsername = strtolower(trim((string) $request->username));
 
@@ -303,11 +305,11 @@ class AuthController extends Controller
             ], 422);
         }
 
-        if (User::withoutGlobalScopes()->whereRaw('LOWER(username) = ?', [$normalizedUsername])->exists()) {
+        if (UsedUsername::isUnavailable($normalizedUsername)) {
             return response()->json([
                 'success' => false,
-                'message' => 'This username is already taken by another user. Please choose a different username.',
-                'errors'  => ['username' => ['This username is already taken by another user. Please choose a different username.']],
+                'message' => 'This username has already been used and cannot be reused. Please choose a different username.',
+                'errors'  => ['username' => ['This username has already been used and cannot be reused. Please choose a different username.']],
             ], 422);
         }
 
