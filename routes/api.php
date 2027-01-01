@@ -20,6 +20,16 @@ use App\Http\Controllers\ContactController;
 use App\Http\Controllers\MomoPaymentController;
 use App\Http\Controllers\NexumPayController;
 
+// Lightweight public connectivity health check (used by mobile/PWA clients on Wi-Fi & mobile data)
+Route::match(['get', 'head'], '/health', function () {
+    return response()->json([
+        'ok'        => true,
+        'success'   => true,
+        'status'    => 'ok',
+        'timestamp' => now(),
+    ], 200)->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+});
+
 // Public routes — no token required
 Route::post('/login', [AuthController::class, 'login']);
 Route::post('/register', [AuthController::class, 'register'])
@@ -92,26 +102,8 @@ Route::middleware(['auth:sanctum', 'throttle:api', 'tenant'])->group(function ()
         return response()->json(['success' => true, 'message' => 'API is working!', 'timestamp' => now()]);
     });
 
-    // Health Check
-    Route::get('/health', function () {
-        return response()->json([
-            'success' => true,
-            'message' => 'Inventory & Sales Management API',
-            'version' => '1.0.0',
-            'status' => 'healthy',
-            'timestamp' => now(),
-            'endpoints' => [
-                'tenants'         => '/api/tenants',
-                'users'           => '/api/users',
-                'categories'      => '/api/categories',
-                'suppliers'       => '/api/suppliers',
-                'products'        => '/api/products',
-                'sales'           => '/api/sales',
-                'purchases'       => '/api/purchases',
-                'stock-movements' => '/api/stock-movements',
-            ],
-        ]);
-    });
+    // Lightweight Notification Bell Summary (< 1 KB payload for low mobile data usage)
+    Route::get('/notifications/summary', [\App\Http\Controllers\NotificationController::class, 'summary']);
 
     // Roles
     Route::prefix('roles')->group(function () {

@@ -17,6 +17,11 @@ class ApiFloodProtection
 {
     public function handle(Request $request, Closure $next): Response
     {
+        // Always allow lightweight mobile/PWA connectivity probes without burning shared carrier CGNAT IP quota
+        if ($request->is('api/health')) {
+            return $next($request);
+        }
+
         $maxAttempts = max(1, (int) config('ratelimit.global_per_minute', 300));
         $key = 'api:global-ip:' . $request->ip();
 
