@@ -46,7 +46,7 @@ class SubscriptionService
             'name'         => 'Business',
             'slug'         => 'business',
             'max_users'    => 10,
-            'max_products' => 200,
+            'max_products' => 500,
             'price'        => 30000.00,
             'annual_price' => 300000.00,
             'currency'     => 'UGX',
@@ -59,7 +59,7 @@ class SubscriptionService
         'Business Plus' => [
             'name'         => 'Business Plus',
             'slug'         => 'business_plus',
-            'max_users'    => 10,
+            'max_users'    => 20,
             'max_products' => 1000,
             'price'        => 50000.00,
             'annual_price' => 500000.00,
@@ -237,7 +237,7 @@ class SubscriptionService
             return 'Free version only accepts 500 products, upgrade to add more products';
         }
         if ($resolved === 'Business') {
-            return 'Business package only accepts 200 products, upgrade to add more products';
+            return 'Business package only accepts 500 products, upgrade to add more products';
         }
         if ($resolved === 'Business Plus') {
             return 'Business Plus package only accepts 1000 products, upgrade to add more products';

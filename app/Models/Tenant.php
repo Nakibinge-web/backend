@@ -398,6 +398,11 @@ class Tenant extends Model
         return $this->hasMany(Chat::class);
     }
 
+    public function feedbacks()
+    {
+        return $this->hasMany(Feedback::class);
+    }
+
     public function subscription()
     {
         return $this->hasOne(TenantSubscription::class);

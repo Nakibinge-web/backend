@@ -315,6 +315,11 @@ Route::middleware(['auth:sanctum', 'throttle:api', 'tenant'])->group(function ()
         Route::get('/business', [\App\Http\Controllers\SettingsController::class, 'getBusinessInfo']);
         Route::match(['put', 'post'], '/business', [\App\Http\Controllers\SettingsController::class, 'updateBusinessInfo']);
         Route::match(['put', 'post'], '/modules', [\App\Http\Controllers\SettingsController::class, 'updateModules']);
+
+        // Owner Application Feedback Submission (write-only for tenants; only developers review feedback)
+        Route::prefix('feedback')->middleware('role:owner,developer')->group(function () {
+            Route::post('/', [\App\Http\Controllers\FeedbackController::class, 'store']);
+        });
     });
 });
 
@@ -326,6 +331,12 @@ Route::prefix('developer')->middleware(['auth:sanctum', 'throttle:developer', 'd
 
     // Aggregated Dashboard Metrics
     Route::get('/dashboard/stats', [\App\Http\Controllers\Developer\DeveloperDashboardController::class, 'stats']);
+
+    // Customer Reviews & Feedback Management (developer-only read, review & delete)
+    Route::get('/feedback', [\App\Http\Controllers\Developer\DeveloperFeedbackController::class, 'index']);
+    Route::get('/feedback/{id}', [\App\Http\Controllers\Developer\DeveloperFeedbackController::class, 'show'])->whereNumber('id');
+    Route::patch('/feedback/{id}/review', [\App\Http\Controllers\Developer\DeveloperFeedbackController::class, 'review'])->whereNumber('id');
+    Route::delete('/feedback/{id}', [\App\Http\Controllers\Developer\DeveloperFeedbackController::class, 'destroy'])->whereNumber('id');
 
     // Request Telemetry Logs (requires developer.telemetry.view)
     Route::middleware('developer:developer.telemetry.view')->group(function () {

@@ -40,7 +40,7 @@ class NexumPayController extends Controller
             'annualPrice'       => 300000,
             'currency'          => 'UGX',
             'features'          => [
-                'Up to 200 products',
+                'Up to 500 products',
                 '10 users (1 owner and 9 other users)',
                 'Point of sale (POS) terminal',
                 'Products and Stock',
@@ -61,7 +61,7 @@ class NexumPayController extends Controller
             'currency'          => 'UGX',
             'features'          => [
                 'Up to 1,000 products',
-                'Up to 10 staff users',
+                '20 user accounts for one business',
                 'All features in Business',
                 'Customers management',
                 'Suppliers management',

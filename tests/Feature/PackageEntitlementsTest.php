@@ -91,12 +91,12 @@ class PackageEntitlementsTest extends TestCase
             SubscriptionService::productQuotaViolation($freeTenant, 1, $freeOwner)
         );
 
-        // Business (formerly Starter): 200 products max
+        // Business: 500 products max
         [$bizTenant, $bizOwner] = $this->createTenantWithUser('owner', [
             'subscription_plan'   => 'business',
             'subscription_status' => 'active',
         ]);
-        for ($i = 0; $i < 200; $i++) {
+        for ($i = 0; $i < 500; $i++) {
             Product::create([
                 'tenant_id' => $bizTenant->id,
                 'name'      => "Business Item {$i}",
@@ -106,11 +106,11 @@ class PackageEntitlementsTest extends TestCase
             ]);
         }
         $this->assertSame(
-            'Business package only accepts 200 products, upgrade to add more products',
+            'Business package only accepts 500 products, upgrade to add more products',
             SubscriptionService::productQuotaViolation($bizTenant, 1, $bizOwner)
         );
 
-        // Business Plus (formerly Business): 1000 products max
+        // Business Plus: 1000 products max and 20 users max
         [$plusTenant, $plusOwner] = $this->createTenantWithUser('owner', [
             'subscription_plan'   => 'business_plus',
             'subscription_status' => 'active',
@@ -119,6 +119,8 @@ class PackageEntitlementsTest extends TestCase
             'Business Plus package only accepts 1000 products, upgrade to add more products',
             SubscriptionService::productQuotaViolation($plusTenant, 1001, $plusOwner)
         );
+        $this->assertNull(SubscriptionService::userQuotaViolation($plusTenant, 19, $plusOwner));
+        $this->assertNotNull(SubscriptionService::userQuotaViolation($plusTenant, 20, $plusOwner));
 
         // Business Max (formerly Business Plus): unlimited
         [$maxTenant, $maxOwner] = $this->createTenantWithUser('owner', [

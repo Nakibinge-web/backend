@@ -69,6 +69,9 @@ class DeveloperDashboardController extends Controller
         // Payment attempts & failed payment telemetry
         $paymentStats = DeveloperPaymentController::getDashboardPaymentStats(6);
 
+        // Customer feedback / reviews telemetry
+        $feedbackStats = DeveloperFeedbackController::getDashboardFeedbackStats(5);
+
         return response()->json([
             'success' => true,
             'data'    => [
@@ -85,6 +88,7 @@ class DeveloperDashboardController extends Controller
                     'expired'   => $expiredSubscriptions,
                 ],
                 'payments' => $paymentStats['summary'],
+                'feedback' => $feedbackStats['summary'],
                 'telemetry_24h' => [
                     'total_requests' => $requests24h,
                     'errors'         => $errors24h,
@@ -94,6 +98,7 @@ class DeveloperDashboardController extends Controller
                 'recent_errors'          => $recentErrors,
                 'recent_activity'        => $recentActivity,
                 'recent_failed_payments' => $paymentStats['recent_failed_payments'],
+                'recent_feedback'        => $feedbackStats['recent_feedback'],
             ],
         ]);
     }
